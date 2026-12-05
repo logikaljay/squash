@@ -1,0 +1,36 @@
+# Keep the build context small and free of secrets and local state.
+.git
+.github
+.tanstack
+.vinxi
+.output
+.nitro
+.vite
+node_modules
+dist
+dist-ssr
+data
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.tsbuildinfo
+.DS_Store
+
+# secrets and local env
+.env
+.env.*
+!.env.example
+*.local
+*.pem
+*.key
+
+# not needed in the image (deploy/docker holds the entrypoint and Anthropic's release key)
+deploy/*
+!deploy/docker
+docs
+Dockerfile
+.dockerignore
+docker-compose*.yml
+compose*.yml
+*.md

@@ -1,0 +1,29 @@
+# Non-secret settings. Every variable is described in docs/configuration.md.
+# After changing this, restart the pod: kubectl -n squash rollout restart statefulset/squash
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: squash-config
+  labels:
+    app.kubernetes.io/name: squash
+data:
+  # Public base URL, exactly as GitHub and browsers reach it (scheme + host, no trailing path).
+  SQUASH_URL: https://squash.example.com
+  # invite: only the first user and invited GitHub logins can sign in. open: anyone.
+  SQUASH_SIGNUPS: invite
+  # Reviews run in parallel. Raise memory limits with it (see statefulset.yaml).
+  SQUASH_REVIEW_CONCURRENCY: "2"
+  # Seconds between a PR closing and learning rules from it (only when learned rules are on).
+  # SQUASH_LEARN_DELAY_SECONDS: "60"
+  # Uncomment to let OpenAI-compatible providers use private/in-cluster URLs (e.g. an Ollama Service).
+  # SQUASH_ALLOW_PRIVATE_PROVIDER_URLS: "1"
+  # GitHub Enterprise Server only.
+  # GITHUB_URL: https://github.example.com
+
+  # Claude subscription provider. The image does not contain Claude Code (it is Anthropic's
+  # proprietary software). "1" makes the pod download the official CLI from Anthropic at start,
+  # verify its signature and checksum, and keep it on the data volume (~400 MB; downloaded once
+  # per version, not at every start). The pod needs HTTPS egress to downloads.claude.ai.
+  # SQUASH_INSTALL_CLAUDE_CODE: "1"
+  # Optional: a specific Claude Code version instead of the one pinned in the image.
+  # SQUASH_CLAUDE_CODE_VERSION: "2.1.332"

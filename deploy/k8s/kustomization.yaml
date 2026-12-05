@@ -1,0 +1,30 @@
+# squash on Kubernetes. See docs/self-hosting.md.
+#
+#   1. Edit configmap.yaml (SQUASH_URL) and ingress.yaml (host, class, TLS), or use httproute.yaml
+#      (Gateway API) instead of ingress.yaml.
+#   2. Provide SQUASH_SECRET: fill in secret.yaml, or create the Secret out of band and drop it below.
+#   3. kubectl apply -k deploy/k8s
+#   4. kubectl -n squash logs statefulset/squash   # the first-run setup link is printed here
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: squash
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: squash
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - secret.yaml
+  - service.yaml
+  - statefulset.yaml
+  - ingress.yaml # or httproute.yaml (Gateway API)
+  # - networkpolicy.yaml   # optional; adapt it first
+
+images:
+  - name: ghcr.io/logikaljay/squash
+    # Pin a release (e.g. 1.2.3) in production. `latest` follows the newest release.
+    newTag: latest

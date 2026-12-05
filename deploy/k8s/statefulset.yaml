@@ -1,0 +1,134 @@
+# squash runs as ONE pod. Read this before changing `replicas` or the update strategy.
+#
+# squash keeps all of its state in a single SQLite database (plus a git repo cache) on one volume,
+# and runs its job worker inside the web process. SQLite is a file, not a server: two pods writing
+# the same file over a network filesystem corrupt it, and two workers would run every review twice.
+# So:
+#   - replicas is 1 and must stay 1. Scaling up does not add capacity; raise
+#     SQUASH_REVIEW_CONCURRENCY (and the resources below) instead.
+#   - it is a StatefulSet, not a Deployment: a StatefulSet never starts the replacement pod until
+#     the old one has fully terminated, so an upgrade can never run two pods against one database.
+#     (A Deployment's RollingUpdate would, and `Recreate` is easy to "fix" back.)
+#   - the volume is ReadWriteOnce block storage (not NFS/SMB: SQLite's locking and WAL need a local
+#     filesystem).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: squash
+  labels:
+    app.kubernetes.io/name: squash
+    app.kubernetes.io/component: server
+spec:
+  replicas: 1 # Must stay 1. See the comment at the top of this file.
+  serviceName: squash
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate # with one replica: stop the old pod, then start the new one
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: squash
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: squash
+        app.kubernetes.io/component: server
+    spec:
+      # On SIGTERM squash stops taking jobs and waits up to 25 s for running reviews, then puts them
+      # back in the queue. 45 s leaves room for that plus closing the database.
+      terminationGracePeriodSeconds: 45
+      automountServiceAccountToken: false # squash never talks to the Kubernetes API
+      enableServiceLinks: false # don't inject SQUASH_SERVICE_HOST/SQUASH_PORT-style variables
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001 # makes the volume writable by the squash user
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: squash
+          image: ghcr.io/logikaljay/squash:latest # pinned by `images:` in kustomization.yaml
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: squash-config
+            - secretRef:
+                name: squash-secrets
+          env:
+            # Fixed by the image layout; listed so they are visible here.
+            - name: SQUASH_DATA_DIR
+              value: /data
+            - name: PORT
+              value: "3000"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+          # Boot applies database migrations before serving; give it time on first start/upgrades
+          # (and, with SQUASH_INSTALL_CLAUDE_CODE=1, for the first download of Claude Code).
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60 # up to 5 minutes
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 4
+          # Sizing: the server itself idles around 100 MiB. What costs memory and CPU is reviews:
+          # each running review holds a git checkout and, with the Claude/Codex subscription
+          # providers, a CLI process of a few hundred MiB. The limits below suit the default
+          # SQUASH_REVIEW_CONCURRENCY=2; add roughly 512 MiB of memory and 0.5 CPU per extra
+          # concurrent review. API-key providers (Anthropic, OpenAI, ...) need much less.
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+              # No CPU limit on purpose: throttling makes webhook responses slow; the request
+              # reserves what squash needs. Add one if your cluster policy requires it.
+      volumes:
+        # Scratch space: each claude/codex run gets a temporary HOME here. Lost on restart.
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/name: squash
+      spec:
+        # ReadWriteOncePod is an even stronger single-writer guarantee if your CSI driver supports it.
+        accessModes: ["ReadWriteOnce"]
+        # storageClassName: fast-ssd   # block storage; never an NFS/SMB-backed class
+        resources:
+          requests:
+            # The database is small (MBs). Most of the space is the git cache of watched repos
+            # (blob-less clones) and review checkouts. 10 Gi suits dozens of medium repos.
+            # SQUASH_INSTALL_CLAUDE_CODE=1 keeps the Claude Code CLI here too (~400 MB), so the
+            # volume must allow executing files (any normal block volume does).
+            storage: 10Gi

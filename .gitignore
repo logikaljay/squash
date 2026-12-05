@@ -1,0 +1,25 @@
+node_modules
+.DS_Store
+
+# build output
+dist
+dist-ssr
+.output
+.nitro
+.tanstack
+.vinxi
+*.tsbuildinfo
+
+# local data (SQLite db, repo cache, workspaces)
+data/
+*.db
+*.db-*
+*.db.*
+*.sqlite
+*.sqlite-*
+
+# env
+.env
+.env.*
+!.env.example
+*.local

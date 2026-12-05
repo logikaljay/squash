@@ -1,0 +1,110 @@
+# squash on a single host with Docker Compose. See docs/self-hosting.md.
+#
+#   (create .env with SQUASH_URL and SQUASH_SECRET; see .env.example)
+#
+#   From a clone of the repository (builds the image locally):
+#     docker compose up -d --build                    # squash only, on 127.0.0.1:3000
+#     docker compose --profile caddy up -d --build    # plus Caddy: HTTPS on 80/443 for SQUASH_URL
+#
+#   With only this file (pulls the published image; nothing is built):
+#     docker compose up -d
+#     docker compose --profile caddy up -d
+#
+#   docker compose logs squash | grep '/setup?token='   # the first-run setup link
+#
+# How people and GitHub reach squash. squash itself is published on 127.0.0.1 only, never
+# directly to the network. Pick one of:
+#   1. The bundled Caddy (`--profile caddy`): Caddy listens on 80/443, gets a Let's Encrypt
+#      certificate for the host in SQUASH_URL (https://…), and proxies to squash. Open SQUASH_URL.
+#   2. Your own reverse proxy on this host: point it at http://127.0.0.1:${SQUASH_HOST_PORT:-3000}
+#      and make it serve SQUASH_URL with TLS (docs/self-hosting.md#behind-your-own-reverse-proxy).
+# A trial on this machine only also works: SQUASH_URL=http://localhost:3000, open that URL.
+#
+# squash keeps everything in one SQLite database on the `squash-data` volume. Run exactly one
+# squash container against that volume: never `--scale squash=2`.
+
+name: squash
+
+services:
+  squash:
+    # The published image, or what `--build` builds from this directory (tagged with this name).
+    # Pin a release in production, e.g. SQUASH_IMAGE=ghcr.io/logikaljay/squash:1.2.3 in .env, or a
+    # -slim tag (no codex CLI). Published images never contain Claude Code; to use a Claude
+    # subscription set SQUASH_INSTALL_CLAUDE_CODE=1 in .env (docs/self-hosting.md).
+    image: ${SQUASH_IMAGE:-ghcr.io/logikaljay/squash:latest}
+    build:
+      context: .
+      args:
+        INCLUDE_CODEX: ${SQUASH_BUILD_INCLUDE_CODEX:-true}
+        # true bakes Claude Code into YOUR local build. Never push such an image anywhere.
+        INCLUDE_CLAUDE_CODE: ${SQUASH_BUILD_INCLUDE_CLAUDE_CODE:-false}
+    env_file:
+      - path: .env
+        required: true
+    restart: unless-stopped
+    # Host-local only (see the top of this file). Caddy reaches squash over the Compose network.
+    ports:
+      - "127.0.0.1:${SQUASH_HOST_PORT:-3000}:3000"
+    volumes:
+      # Database, git cache, review checkouts, and Claude Code when SQUASH_INSTALL_CLAUDE_CODE=1.
+      - squash-data:/data
+    # Hardening that costs nothing: squash only writes to /data and /tmp.
+    read_only: true
+    tmpfs:
+      # Temporary HOME for each claude/codex run, deleted afterwards.
+      - /tmp:rw,nosuid,nodev,size=1g
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # On SIGTERM the worker waits up to 25 s for running reviews before re-queueing them.
+    stop_grace_period: 40s
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      # Migrations, and the first Claude Code download when SQUASH_INSTALL_CLAUDE_CODE=1.
+      start_period: 3m
+      start_interval: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # Optional reverse proxy with automatic HTTPS (Let's Encrypt): add `--profile caddy`.
+  # Needs SQUASH_URL=https://<your domain> in .env, a DNS record for that domain pointing at this
+  # host, and ports 80 and 443 reachable from the internet (Let's Encrypt and GitHub's webhooks).
+  caddy:
+    image: caddy:2.11.9-alpine
+    profiles: [caddy]
+    restart: unless-stopped
+    depends_on:
+      squash:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+
+configs:
+  # The site address is SQUASH_URL itself, so the public URL and squash's idea of it can't drift.
+  caddyfile:
+    content: |
+      ${SQUASH_URL:?set SQUASH_URL in .env} {
+        encode zstd gzip
+        reverse_proxy squash:3000
+        # squash sets its own security headers (HSTS, CSP, nosniff, …); don't override them here.
+        header -Server
+      }
+
+volumes:
+  squash-data:
+  caddy-data:
+  caddy-config:

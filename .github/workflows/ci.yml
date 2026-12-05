@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Typecheck, lint, test, build, e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          # Keep in step with the Bun base image in the Dockerfile (Renovate bumps both together).
+          bun-version: 1.4.5
+
+      # The tests and the e2e run shell out to git (the e2e serves a repository with
+      # `git http-backend`) and bind ports on 127.0.0.1; the runner image has both.
+      - name: Tool versions
+        run: bun --version && git --version && test -x "$(git --exec-path)/git-http-backend"
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Route tree is up to date
+        run: git diff --exit-code -- src/routeTree.gen.ts
+
+      - name: Lint
+        run: bun run lint
+
+      - name: Test
+        run: bun test
+
+      - name: Build
+        run: bun run build
+
+      - name: End-to-end (production build against a fake GitHub and model)
+        run: bun run e2e --no-build
+        timeout-minutes: 5

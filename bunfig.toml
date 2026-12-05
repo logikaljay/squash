@@ -1,0 +1,6 @@
+[test]
+preload = ["./src/test-setup.ts"]
+# Only squash's own tests. Without this, `bun test` discovers every *.test.* under the working
+# directory, including the pull request checkouts a running dev instance keeps in ./data/work:
+# other people's code, which must never be executed.
+root = "src"

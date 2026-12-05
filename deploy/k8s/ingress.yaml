@@ -1,0 +1,44 @@
+# Example Ingress, for any Ingress controller. If your cluster uses Gateway API instead, delete this
+# file from kustomization.yaml and use httproute.yaml.
+#
+# Adapt three things:
+#   1. ingressClassName: your controller's class (`kubectl get ingressclass`).
+#   2. host: the host of SQUASH_URL in configmap.yaml, exactly (GitHub sends OAuth callbacks and
+#      webhooks there).
+#   3. TLS: a Secret with the certificate for that host (or let cert-manager create it, below).
+#
+# The one controller-specific requirement: allow REQUEST BODIES UP TO ABOUT 25 MB. GitHub's webhook
+# payloads can be several MB and squash accepts up to 25 MB; some controllers default to 1 MB and
+# answer 413 (GitHub then shows the delivery as failed). How to raise it depends on the controller,
+# usually an annotation or a policy resource; check its documentation for "body size". Controllers
+# without a default limit need nothing.
+#
+# GitHub must reach POST /api/webhooks/github from the internet. Users' browsers must reach the
+# rest (sign-in redirects through GitHub and back).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: squash
+  labels:
+    app.kubernetes.io/name: squash
+  annotations:
+    # cert-manager (optional): issue the certificate for the host below. Remove if you don't use it.
+    cert-manager.io/cluster-issuer: letsencrypt
+    # Add your controller's request-body-size setting here (≥ 26 MB), see above.
+spec:
+  ingressClassName: change-me # ← your IngressClass name
+  tls:
+    - hosts:
+        - squash.example.com
+      secretName: squash-tls
+  rules:
+    - host: squash.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: squash
+                port:
+                  name: http

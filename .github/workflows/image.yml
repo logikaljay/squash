@@ -1,0 +1,146 @@
+# Builds the container image. Publishes multi-arch (amd64 + arm64) images to
+# ghcr.io/logikaljay/squash on pushes to main and on version tags (v1.2.3); on pull requests it
+# builds amd64 only, pushes nothing, and smoke-tests the image.
+#
+# Tags:
+#   v1.2.3 tag        →  1.2.3, 1.2, 1, latest      and  1.2.3-slim, 1.2-slim, 1-slim, latest-slim
+#   v1.2.3-rc.1 tag   →  1.2.3-rc.1                 and  1.2.3-rc.1-slim          (never latest)
+#   main              →  main, sha-<short sha>      and  main-slim, sha-<short sha>-slim
+#
+# Variants: the default image contains git and the Codex CLI (Apache-2.0); "-slim" contains
+# neither CLI. Claude Code is proprietary to Anthropic and is NEVER built into a published image:
+# INCLUDE_CLAUDE_CODE is pinned to false below. Users who want it set SQUASH_INSTALL_CLAUDE_CODE=1
+# and the container fetches it from Anthropic at start (deploy/docker/entrypoint.sh).
+name: Image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - deploy/docker/**
+      - package.json
+      - bun.lock
+      - .github/workflows/image.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/logikaljay/squash
+  PUSH: ${{ github.event_name != 'pull_request' }}
+
+jobs:
+  image:
+    name: Image (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io (the token is read-only on pull requests from forks)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: default
+            include_codex: "true"
+            suffix: ""
+          - variant: slim
+            include_codex: "false"
+            suffix: "-slim"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: env.PUSH == 'true'
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ghcr.io
+        if: env.PUSH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: |
+            latest=false
+            suffix=${{ matrix.suffix }},onlatest=true
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+            type=ref,event=branch
+            type=sha,format=short,enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=pr
+          labels: |
+            org.opencontainers.image.title=squash
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.documentation=https://github.com/logikaljay/squash/blob/main/docs/self-hosting.md
+
+      - name: Build${{ env.PUSH == 'true' && ' and push' || '' }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ env.PUSH == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          push: ${{ env.PUSH == 'true' }}
+          load: ${{ env.PUSH != 'true' }}
+          # INCLUDE_CLAUDE_CODE must stay false: published images never contain Claude Code.
+          build-args: |
+            INCLUDE_CODEX=${{ matrix.include_codex }}
+            INCLUDE_CLAUDE_CODE=false
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          provenance: ${{ env.PUSH == 'true' && 'mode=max' || 'false' }}
+          sbom: ${{ env.PUSH == 'true' }}
+          cache-from: type=gha,scope=image-${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.variant }}
+
+      - name: Smoke test
+        if: env.PUSH != 'true'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          INCLUDE_CODEX: ${{ matrix.include_codex }}
+        run: |
+          set -eu
+          image="$(printf '%s\n' "$TAGS" | head -n1)"
+          docker run --rm --entrypoint sh "$image" -c '
+            set -eu
+            if command -v claude >/dev/null 2>&1; then echo "claude must not be in the image" >&2; exit 1; fi
+            if [ "$0" = true ]; then codex --version; elif command -v codex >/dev/null 2>&1; then echo "codex must not be in -slim" >&2; exit 1; fi
+            git --version
+            test "$(id -u)" = 10001
+          ' "$INCLUDE_CODEX"
+          docker run -d --name smoke -e SQUASH_SECRET="$(openssl rand -hex 32)" \
+            --read-only --tmpfs /tmp:rw,nosuid,nodev,size=256m --cap-drop ALL \
+            --security-opt no-new-privileges:true "$image"
+          for _ in $(seq 1 60); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' smoke)"
+            [ "$status" = healthy ] && break
+            sleep 2
+          done
+          docker logs smoke
+          test "$status" = healthy
+          docker stop -t 40 smoke
+          test "$(docker inspect -f '{{.State.ExitCode}}' smoke)" = 0

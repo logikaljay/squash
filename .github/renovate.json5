@@ -1,0 +1,58 @@
+// Renovate keeps the deployment pins from rotting: the SHA-pinned GitHub Actions, the Bun base
+// image digests (and the matching bun-version in CI), the Caddy image in docker-compose.yml, and
+// the Codex and Claude Code CLI versions pinned in the Dockerfile.
+//
+// Renovate rather than Dependabot because Dependabot cannot follow versions pinned in Dockerfile
+// ARGs (the CLI versions) and only partly follows base images selected through ARGs.
+// Needs the Renovate GitHub App on the repository (or a self-hosted Renovate).
+//
+// Application dependencies (package.json) are deliberately left out: they are upgraded by hand
+// (see AGENTS.md).
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: ['config:recommended', 'helpers:pinGitHubActionDigests', ':semanticCommitsDisabled'],
+  enabledManagers: ['github-actions', 'dockerfile', 'docker-compose', 'custom.regex'],
+  labels: ['dependencies'],
+  schedule: ['before 6am on monday'],
+  prConcurrentLimit: 5,
+  customManagers: [
+    {
+      // `# renovate: datasource=… depName=… [extractVersion=…]` followed by `ARG <NAME>_VERSION=<version>`
+      customType: 'regex',
+      description: 'CLI versions pinned in the Dockerfile',
+      managerFilePatterns: ['/(^|/)Dockerfile$/'],
+      matchStrings: [
+        '# renovate: datasource=(?<datasource>[a-z-]+) depName=(?<depName>\\S+)(?: extractVersion=(?<extractVersion>\\S+))?\\s+ARG [A-Z0-9_]+_VERSION=(?<currentValue>\\S+)',
+      ],
+    },
+    {
+      customType: 'regex',
+      description: 'Bun version used by CI (same as the Dockerfile base image)',
+      managerFilePatterns: ['/^\\.github/workflows/ci\\.yml$/'],
+      matchStrings: ['bun-version: (?<currentValue>\\d+\\.\\d+\\.\\d+)'],
+      datasourceTemplate: 'docker',
+      depNameTemplate: 'oven/bun',
+    },
+  ],
+  packageRules: [
+    {
+      description: 'One PR for all GitHub Actions updates',
+      matchManagers: ['github-actions'],
+      groupName: 'GitHub Actions',
+    },
+    {
+      description: 'Bun: base images and CI together',
+      matchDepNames: ['oven/bun'],
+      groupName: 'Bun',
+    },
+    {
+      description: 'The CLIs need new checksums by hand; the image build fails until they are updated',
+      matchDepNames: ['@anthropic-ai/claude-code', 'openai/codex'],
+      // Claude Code releases almost daily; follow it weekly at most and let a release settle first.
+      minimumReleaseAge: '7 days',
+      prBodyNotes: [
+        '**Before merging:** update the SHA-256 checksums next to the version in the `Dockerfile` (the commands are in the comment above the pins), then check the CLI flags still match `src/server/inference/cli/*.ts`: `SQUASH_CLI_E2E=1 bun test src/server/inference/cli/cli-e2e.test.ts`. The image build in this PR fails until the checksums match.',
+      ],
+    },
+  ],
+}
