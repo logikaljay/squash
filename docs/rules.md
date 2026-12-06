@@ -133,6 +133,11 @@ squash saves the text as an active rule for **this repository**, reacts with ðŸ‘
 
 ## Learned rules
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/rules-dark.png">
+  <img src="screenshots/rules.png" alt="Rule suggestions in squash: rules proposed from pull request feedback, each with the evidence behind it, waiting for an admin to accept, edit or dismiss">
+</picture>
+
 Off by default. Turn on **Suggest rules** in the team, organisation or repository settings. It also needs a model to be configured for the repository.
 
 When a PR closes (merged or not), about a minute later squash gathers what the PR can teach:

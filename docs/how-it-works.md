@@ -311,6 +311,11 @@ Your API keys are never exposed to the fork's code, because that code never runs
 
 ## Settings
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/settings-dark.png">
+  <img src="screenshots/settings.png" alt="Layered settings: a repository inheriting its trigger mode from the team and overriding its model">
+</picture>
+
 Every setting has a team default (**Settings → Review defaults**, and the model under **Settings → Models**), which an organisation can override on its **Settings** tab, and a repository on its own **Settings** tab. Each value is resolved on its own: a repository can take its trigger from the team and its model from its organisation. Organisation and repository settings pages say where an inherited value comes from ("Inherited from team"); a value overridden there has a **Reset** that goes back to inheriting. Only admins can change settings.
 
 | Setting | Default | What it does |
