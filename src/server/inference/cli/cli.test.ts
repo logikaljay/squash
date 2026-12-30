@@ -3,15 +3,24 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { z } from 'zod'
+import { InferenceError } from '../errors'
 import {
   buildClaudeArgs,
   buildClaudeEnv,
   type CLAUDE_SETTINGS,
   ClaudeCodeEngine,
+  describeClaudeProgress,
   parseClaudeOutput,
 } from './claude-code'
-import { buildCodexArgs, buildCodexEnv, CodexEngine, parseCodexEvents, parseCodexModels } from './codex'
-import { baseChildEnv, classifyCliText, redact } from './common'
+import {
+  buildCodexArgs,
+  buildCodexEnv,
+  CodexEngine,
+  describeCodexProgress,
+  parseCodexEvents,
+  parseCodexModels,
+} from './codex'
+import { baseChildEnv, classifyCliText, redact, timeoutWithProgress } from './common'
 import { findExecutable, KeyedLock, runProcess } from './process'
 
 // Recorded shapes: the two claude results below were captured from `claude -p --output-format json`
@@ -207,6 +216,104 @@ describe('argv', () => {
     expect(args).not.toContain('--trust')
     expect(args).not.toContain('--dangerously-bypass-approvals-and-sandbox')
     expect(args.at(-1)).toBe('-')
+  })
+
+  test('a call wanted in seconds asks each CLI for low effort; anything else keeps the model default', () => {
+    const claude = { model: 'x', systemPromptFile: 'f', jsonSchema: {}, mcpConfig: null, maxTurns: 3 }
+    const quick = buildClaudeArgs({ ...claude, effort: 'low' })
+    expect(quick[quick.indexOf('--effort') + 1]).toBe('low')
+    expect(buildClaudeArgs(claude)).not.toContain('--effort')
+
+    const codex = { model: 'm', cwd: '/ws', schemaFile: 's', lastMessageFile: 'o' }
+    const args = buildCodexArgs({ ...codex, effort: 'low' })
+    expect(args.flatMap((a, i) => (args[i - 1] === '-c' ? [a] : []))).toContain('model_reasoning_effort="low"')
+    expect(args.at(-1)).toBe('-')
+    expect(buildCodexArgs(codex).join(' ')).not.toContain('model_reasoning_effort')
+  })
+})
+
+describe('how far a stopped run had got', () => {
+  const lines = (...events: unknown[]) => events.map((e) => JSON.stringify(e)).join('\n')
+
+  test("codex: says whether the model had answered, and repeats the CLI's own notices, never content", () => {
+    expect(describeCodexProgress('')).toBe('codex had not started the turn')
+    expect(describeCodexProgress(lines({ type: 'thread.started' }))).toBe('codex had not started the turn')
+    expect(describeCodexProgress(lines({ type: 'thread.started' }, { type: 'turn.started' }))).toBe(
+      'codex was waiting for the model: nothing had come back',
+    )
+    const reconnecting = describeCodexProgress(
+      lines(
+        { type: 'turn.started' },
+        { type: 'error', message: 'Reconnecting... 1/5 (stream disconnected before completion)' },
+        { type: 'error', message: 'Reconnecting... 2/5 (stream disconnected before completion)' },
+      ),
+    )
+    expect(reconnecting).toBe(
+      'codex was waiting for the model: nothing had come back; 2 CLI notices, last: Reconnecting... 2/5 (stream disconnected before completion)',
+    )
+    const working = describeCodexProgress(
+      lines(
+        { type: 'turn.started' },
+        { type: 'item.completed', item: { type: 'reasoning', text: 'the token is hunter2' } },
+        { type: 'item.completed', item: { type: 'mcp_tool_call', server: 'squash', tool: 'read_file' } },
+        { type: 'item.completed', item: { type: 'reasoning', text: 'more' } },
+      ),
+    )
+    expect(working).toBe('codex was still working: 2 reasoning, 1 mcp_tool_call, no answer yet')
+    const answered = describeCodexProgress(
+      lines(
+        { type: 'turn.started' },
+        { type: 'item.completed', item: { type: 'agent_message', text: 'secret answer' } },
+      ),
+    )
+    expect(answered).toBe('codex had an answer but had not finished (1 agent_message)')
+    expect(working + answered).not.toMatch(/hunter2|secret answer/)
+  })
+
+  test('codex: what the CLI said while starting up is not blamed for a model that does not answer', () => {
+    const codeMode = { type: 'item.completed', item: { type: 'error', message: 'Code Mode is unavailable' } }
+    // Before the turn there is nothing else to go on, so it is repeated…
+    expect(describeCodexProgress(lines({ type: 'thread.started' }, codeMode))).toBe(
+      'codex had not started the turn; 1 CLI notice, last: Code Mode is unavailable',
+    )
+    // …once the turn runs, only what was said during it is.
+    expect(describeCodexProgress(lines({ type: 'thread.started' }, codeMode, { type: 'turn.started' }))).toBe(
+      'codex was waiting for the model: nothing had come back',
+    )
+    expect(
+      describeCodexProgress(
+        lines(
+          { type: 'thread.started' },
+          codeMode,
+          { type: 'turn.started' },
+          { type: 'error', message: 'Reconnecting... 1/5' },
+        ),
+      ),
+    ).toBe('codex was waiting for the model: nothing had come back; 1 CLI notice, last: Reconnecting... 1/5')
+  })
+
+  test('claude: counts messages and API retries, never content', () => {
+    expect(describeClaudeProgress('')).toBe('claude had not started')
+    const init = { type: 'system', subtype: 'init', tools: [] }
+    expect(describeClaudeProgress(lines(init))).toBe('claude was waiting for the model: nothing had come back')
+    const out = describeClaudeProgress(
+      lines(
+        init,
+        { type: 'system', subtype: 'api_retry', attempt: 1 },
+        { type: 'assistant', message: { content: [{ type: 'text', text: 'the token is hunter2' }] } },
+      ),
+    )
+    expect(out).toBe('claude was still working: 1 model message, no result yet; 1 API retry')
+  })
+
+  test('only a timeout is given the detail', () => {
+    const timeout = new InferenceError('timeout', 'timed out after 25 s')
+    expect(timeoutWithProgress(timeout, 'codex had not started the turn').message).toBe(
+      'timed out after 25 s (codex had not started the turn)',
+    )
+    expect(timeoutWithProgress(timeout, '')).toBe(timeout)
+    const aborted = new InferenceError('aborted', 'aborted by caller')
+    expect(timeoutWithProgress(aborted, 'codex had not started the turn')).toBe(aborted)
   })
 })
 
@@ -453,7 +560,33 @@ describe('ClaudeCodeEngine with a fake `claude`', () => {
     const started = Date.now()
     const error = await engine.run({ model: 'opus', system: 's', prompt: 'p', schema, timeoutMs: 200 }).catch((e) => e)
     expect(error.kind).toBe('timeout')
+    expect(error.message).toContain('(claude had not started)')
     expect(Date.now() - started).toBeLessThan(5000)
+  })
+
+  test('a quick call passes --effort low, and a timeout says how far the CLI had got', async () => {
+    const record = path.join(dir, 'claude-quick-record')
+    const fake = script(
+      'claude-quick',
+      [
+        `printf '%s\\n' "$@" > "${record}.args"`,
+        'cat > /dev/null',
+        `echo '{"type":"system","subtype":"init","tools":[]}'`,
+        'sleep 30',
+      ].join('\n'),
+    )
+    const engine = new ClaudeCodeEngine({
+      oauthToken: 'sk-ant-oat01-tokentokentoken',
+      binary: fake,
+      parentEnv: parentEnv(),
+    })
+    const error = await engine
+      .run({ model: 'haiku', system: 's', prompt: 'p', schema, timeoutMs: 400, effort: 'low' })
+      .catch((e) => e)
+    expect(error.kind).toBe('timeout')
+    expect(error.message).toContain('(claude was waiting for the model: nothing had come back)')
+    const args = readFileSync(`${record}.args`, 'utf8').split('\n')
+    expect(args[args.indexOf('--effort') + 1]).toBe('low')
   })
 })
 
@@ -590,6 +723,48 @@ describe('CodexEngine with a fake `codex`', () => {
     })
     await Promise.all([1, 2].map(() => engine.run({ model: 'm', system: 's', prompt: 'p', schema })))
     expect(maxActive).toBe(1)
+  })
+
+  test('a quick call sets low reasoning effort, and a timeout says how far the CLI had got', async () => {
+    const record = path.join(dir, 'codex-quick-record')
+    const fake = script(
+      'codex-quick',
+      [
+        `printf '%s\\n' "$@" > "${record}.args"`,
+        'cat > /dev/null',
+        `echo '{"type":"thread.started","thread_id":"t1"}'`,
+        `echo '{"type":"turn.started"}'`,
+        `echo '{"type":"error","message":"Reconnecting... 1/5 (stream disconnected before completion)"}'`,
+        'sleep 30',
+      ].join('\n'),
+    )
+    const engine = new CodexEngine({
+      binary: fake,
+      lockKey: 'quick',
+      parentEnv: parentEnv(),
+      loadAuthJson: () => AUTH_V1,
+    })
+    const started = Date.now()
+    const error = await engine
+      .run({ model: 'gpt-6.2-sol', system: 's', prompt: 'p', schema, timeoutMs: 400, effort: 'low' })
+      .catch((e) => e)
+    expect(error.kind).toBe('timeout')
+    expect(error.message).toContain('codex was waiting for the model: nothing had come back')
+    expect(error.message).toContain('1 CLI notice, last: Reconnecting... 1/5')
+    expect(Date.now() - started).toBeLessThan(5000)
+    const args = readFileSync(`${record}.args`, 'utf8').split('\n')
+    expect(args.flatMap((a, i) => (args[i - 1] === '-c' ? [a] : []))).toContain('model_reasoning_effort="low"')
+
+    // without the hint, the model's own default applies
+    const plain = fakeCodex('codex-plain', { events: codexSuccess('x'), lastMessage: JSON.stringify(valid) })
+    const other = new CodexEngine({
+      binary: plain.file,
+      lockKey: 'plain',
+      parentEnv: parentEnv(),
+      loadAuthJson: () => AUTH_V1,
+    })
+    await other.run({ model: 'm', system: 's', prompt: 'p', schema })
+    expect(readFileSync(`${plain.record}.args`, 'utf8')).not.toContain('model_reasoning_effort')
   })
 
   test('missing CLI and invalid output', async () => {

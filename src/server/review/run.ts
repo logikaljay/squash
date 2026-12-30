@@ -324,6 +324,13 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
   let look: FirstLook | null = storedFirstLook(review)
   const shownLook = (): ShownFirstLook | null =>
     look ? { summary: show.summary ? look.summary : null, risk: show.risk ? look.risk : null } : null
+  // Where the seconds go before the first look is on the pull request: logged when it is taken and
+  // when it is posted, because "how soon" is the whole point of it and only a real run can say.
+  const began = Date.now()
+  const since = () => Date.now() - began
+  const lap = { check: 0, checkout: 0, diff: 0 }
+  const secs = (ms: number) => `${(ms / 1000).toFixed(1)} s`
+  let lookTakenNow = false
 
   let stage: Stage = 'github'
   let gh: ReviewGitHub | null = null
@@ -351,6 +358,7 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
       ).id
       getDb().update(reviews).set({ checkRunId }).where(eq(reviews.id, reviewId)).run()
     }
+    lap.check = since()
 
     stage = 'git'
     const token = await deps().gitToken(ctx.installationId)
@@ -366,11 +374,13 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
       isFork: pr.isFork,
       signal,
     })
+    lap.checkout = since()
     const diff = await computeReviewDiff(ws, {
       lastReviewedSha: pr.lastReviewedSha,
       incremental: settings.incremental,
       signal,
     })
+    lap.diff = since()
     getDb().update(reviews).set({ mode: diff.mode, baseSha: diff.fromSha }).where(eq(reviews.id, reviewId)).run()
     const rctx: ReviewContext = { mode: diff.mode, headSha: review.headSha, fromSha: diff.fromSha, detailsUrl }
     throwIfAborted()
@@ -437,9 +447,13 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
         .limit(1)
         .get()
       try {
-        look = await runFirstLook(await deps().engine(model.providerId), {
+        const taken = await runFirstLook(await deps().engine(model.providerId), {
           model: model.model,
           signal,
+          onTimeout: (n, error) =>
+            console.warn(
+              `[squash] review ${reviewId}: the first look got no answer on attempt ${n} (${error instanceof Error ? error.message : error}); trying once more`,
+            ),
           input: {
             repoFullName: ctx.repo.fullName,
             pr: {
@@ -456,10 +470,15 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
             previous: earlier ? { ...earlier, riskScore: earlier.riskScore as number } : null,
           },
         })
+        look = taken
+        lookTakenNow = true
+        console.log(
+          `[squash] review ${reviewId}: first look in ${secs(taken.durationMs)} on ${providerKind ?? '?'} ${model.model} (attempt ${taken.attempt}; ${taken.usage.inputTokens.toLocaleString('en-US')} in / ${taken.usage.outputTokens.toLocaleString('en-US')} out tokens), ${secs(since())} after the review started (check run ${secs(lap.check)}, checkout ${secs(lap.checkout - lap.check)}, diff ${secs(lap.diff - lap.checkout)})`,
+        )
       } catch (error) {
         throwIfAborted()
         console.warn(
-          `[squash] review ${reviewId}: the first look did not work; the review goes on without it:`,
+          `[squash] review ${reviewId}: the first look did not work after ${secs(since() - lap.diff)}; the review goes on without it:`,
           error instanceof Error ? error.message : error,
         )
       }
@@ -537,6 +556,9 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
             body,
           })
           getDb().update(pullRequests).set({ summaryCommentId: commentId }).where(eq(pullRequests.id, pr.id)).run()
+          if (lookTakenNow) {
+            console.log(`[squash] review ${reviewId}: first look posted ${secs(since())} after the review started`)
+          }
         }
         // (a review in parts reports its progress, with the first look, as soon as it starts)
         if (checkRunId && parts.length <= 1)

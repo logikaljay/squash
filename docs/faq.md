@@ -17,7 +17,7 @@ What the model provider receives for a review:
 
 Files that look like credentials are refused by squash's file tools even if the reviewer asks: `.env` files (except `.env.example` and similar), keys and certificates (`*.pem`, `*.key`, `*.p12`…), SSH keys, `.npmrc`, `.netrc`, `.git-credentials`, `credentials.json`, `auth.json`, Terraform state, and everything under `.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.docker/` and `.kube/`. That's a guard rail, not a guarantee: a secret committed into ordinary source code is ordinary source code. If secrets live in your repository, the model provider is not your biggest problem.
 
-Before the review, the [first look](how-it-works.md#the-first-look) sends the PR title and description, the list of changed files and the diff (cut at about 80,000 characters), with no access to the checkout.
+Before the review, the [first look](how-it-works.md#the-first-look) sends the PR title and description, the list of changed files and the diff (cut at about 40,000 characters), with no access to the checkout.
 
 With learned rules on, closing a PR also sends that PR's feedback: the relevant findings, and excerpts of human review comments.
 

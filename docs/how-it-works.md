@@ -111,13 +111,17 @@ A review takes minutes. Knowing how carefully a PR needs to be looked at shouldn
 
 Low is 1–3, medium 4–6 and high 7–10. The score is about how much damage a mistake in the change could do and how likely one is: what the code touches (authentication, permissions, money, data migrations, concurrency, public APIs, deployment configuration) and how much logic changes, not how many lines. The model is told not to take the PR description's word for it.
 
-The first look is given the PR's title and description, the list of every changed file with its size, and the diff of the whole PR, also when the review itself is incremental. A diff over about 80,000 characters is cut to fit: every file gets the same share, small files stay whole, and the model is told what it wasn't shown. On a later push it also gets the previous summary and risk, so the score moves only when the new commits give a reason.
+The first look is given the PR's title and description, the list of every changed file with its size, and the diff of the whole PR, also when the review itself is incremental. A diff over about 40,000 characters is cut to fit: every file gets the same share, small files stay whole, and the model is told what it wasn't shown. On a later push it also gets the previous summary and risk, so the score moves only when the new commits give a reason.
 
 When the review finishes, its own summary and risk replace the first look in the same comment. The reviewer has read the code by then, and it is given the first look to refine rather than reword, so the two usually agree. If the review fails, is cancelled or is replaced by a newer one, the comment keeps the first look and says what happened in place of "in progress".
 
 The first look follows the review's triggers: it runs when a review runs (a PR opened or pushed to, or `@squash review`), so not on drafts, and in **Manual only** mode not until someone asks. A [large PR waiting for a request](#large-prs-wait-for-a-request) gets one anyway, since that is when it is most useful. A PR [over the review limit](#the-limit-is-about-cost) doesn't.
 
-It uses the review's model, and its tokens are added to the review's. It runs only when **PR summary** or **Risk score** is on. If the call fails, the review carries on and brings its own summary and risk at the end, as it did before there was a first look.
+It uses the review's model, asked for a quick answer: the lightest reasoning the model offers, and a prompt that says to skim rather than review. Its tokens are added to the review's. It runs only when **PR summary** or **Risk score** is on.
+
+It is meant to arrive within seconds of the PR opening, so squash doesn't wait long for it: an attempt that has no answer after 25 seconds is dropped and tried once more. If that fails too, or the call fails for any other reason, the review carries on and brings its own summary and risk at the end, as it did before there was a first look. The server log says how long each first look took and where the time went.
+
+With a ChatGPT (Codex) provider, runs go one at a time, so a first look waits for a review that is already running on the same provider.
 
 ## Large pull requests
 

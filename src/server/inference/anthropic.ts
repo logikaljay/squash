@@ -24,6 +24,7 @@ import { makeToolRunner, SUBMIT_TOOL, submitToolDef, systemFor, toolInstructions
 // - Adaptive thinking + `output_config.effort` on models that support them (4.6+, Fable, Mythos);
 //   legacy models get neither. Unknown ids are treated as current. If a model still rejects a
 //   feature with a 400, the feature is dropped for that model and the turn is retried.
+//   `AgentRequest.effort: 'low'` (a call wanted in seconds) sends effort `low` and no `thinking`.
 // - Server-side refusal fallbacks (`fallbacks: "default"`, beta header): on a policy decline the
 //   API retries on the model's default fallback inside the same call; models without fallbacks
 //   just run alone. A final `refusal` stop reason becomes InferenceError('refused').
@@ -131,6 +132,7 @@ export class AnthropicEngine implements InferenceEngine {
     const output = outputSchema(req.schema)
     const runner = makeToolRunner(req.workspaceDir, req.maxSteps)
     const traits = anthropicModelTraits(req.model)
+    const quick = req.effort === 'low'
     const rejected = rejectedFeatures.get(req.model) ?? new Set<Feature>()
     rejectedFeatures.set(req.model, rejected)
 
@@ -160,8 +162,11 @@ export class AnthropicEngine implements InferenceEngine {
         tools: buildTools(),
       }
       if (!rejected.has('cache')) params.cache_control = { type: 'ephemeral' }
-      if (traits.adaptiveThinking && !rejected.has('thinking')) params.thinking = { type: 'adaptive' }
-      if (traits.effort && !rejected.has('effort')) params.output_config = { effort: 'high' }
+      // A quick call (`effort: 'low'`) leaves `thinking` out: models that can go without thinking
+      // then do, and the ones where it is always on think as little as low effort allows.
+      // (`thinking: disabled` is not sent: current models reject it.)
+      if (traits.adaptiveThinking && !rejected.has('thinking') && !quick) params.thinking = { type: 'adaptive' }
+      if (traits.effort && !rejected.has('effort')) params.output_config = { effort: quick ? 'low' : 'high' }
       if (!rejected.has('fallbacks')) {
         params.betas = [FALLBACK_BETA]
         params.fallbacks = 'default'

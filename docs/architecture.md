@@ -530,6 +530,7 @@ export interface AgentRequest<T> {
   workspaceDir?: string         // read-only checkout the agent may explore
   maxSteps?: number
   timeoutMs?: number
+  effort?: 'low'                // the answer is wanted in seconds: see "Effort" below
   signal?: AbortSignal
   mockOutput?: () => T | Promise<T>   // what the `mock` engine returns; other engines ignore it
 }
@@ -576,6 +577,13 @@ per engine (`anthropic.ts`, `openai.ts`, `mock.ts`, `cli/claude-code.ts`, `cli/c
 - **Run limits.** `maxSteps` (default 40) caps model turns; workspace tool calls are capped at
   4 × maxSteps and 600 KB of tool output per run. On the last turn (or when the budget is spent) the
   model is told to submit; the tool list never changes mid-run. `timeoutMs` default 15 min.
+- **Effort.** `effort: 'low'` says the answer is wanted in seconds (the first look, §9.3b), and every
+  engine then asks for the lightest reasoning its model offers; left out, the engine reasons as it
+  does for a review. Anthropic: no `thinking` parameter and `output_config.effort: low` (never
+  `thinking: disabled`, which current models reject). OpenAI: `reasoning_effort: low`; OpenRouter:
+  `reasoning: { effort: low }`; a 400/404/422 naming "reasoning" drops it for that base URL + model
+  and sends the request again. `openai_compatible`: nothing (unknown servers reject unknown fields).
+  `claude_code`: `--effort low`. `codex`: `-c model_reasoning_effort="low"`. `mock` ignores it.
 - **Workspace tools** (`workspace.ts`, a security boundary — the checkout is attacker-controlled):
   `read_file` (line-numbered, ≤ 2000 lines / 48 KB per call, scans ≤ 32 MB, binary detection),
   `list_dir` (depth ≤ 3, ≤ 500 entries), `grep` (literal by default; regex mode rejects
@@ -610,7 +618,11 @@ per engine (`anthropic.ts`, `openai.ts`, `mock.ts`, `cli/claude-code.ts`, `cli/c
   isolated temporary HOME (removed afterwards), and an environment built from scratch (locale +
   absolute-only PATH + the CLI's own credential) — none of squash's env reaches them. The child runs in
   its own process group; abort/timeout kills the whole group. Output is validated with zod; usage is
-  taken from the CLI's report; no `costUsd` (subscriptions are not billed per token).
+  taken from the CLI's report; no `costUsd` (subscriptions are not billed per token). A `timeout`
+  says how far the CLI had got (`timeoutWithProgress` in `cli/common.ts`, from
+  `describeCodexProgress` / `describeClaudeProgress`): counts of event types and the CLI's own
+  notices only, never model or repository text, e.g. "timed out after 25 s (codex was waiting for the
+  model: nothing had come back; 1 CLI notice, last: Reconnecting... 1/5)".
   - **Repository access = squash's own tools, over MCP.** Both CLIs run with every built-in file and
     shell tool OFF and read the checkout only through `cli/workspace-mcp.ts`, a stdio MCP server
     (hand-written, spec 2025-11-25; accepts 2025-06-18/2025-03-26/2024-11-05 clients) that exposes the
@@ -815,13 +827,21 @@ per engine (`anthropic.ts`, `openai.ts`, `mock.ts`, `cli/claude-code.ts`, `cli/c
    review proper. When `prSummary` or `riskScore` is on, right after the diff checks (over the ceiling, over
    16 MB and `no_changes` return first, with no model call) and before a large PR is held back, one call
    without file tools (`FIRST_LOOK_SYSTEM`, `firstLookSchema` = `{ summary, risk: { score, rationale } }`,
-   `FIRST_LOOK_LIMITS` 3 steps / 2 min, the review's provider and model) is given the PR title/description,
+   `FIRST_LOOK_LIMITS` 3 steps / 25 s per attempt / 2 attempts, `effort: 'low'` (§8), the review's provider
+   and model) is given the PR title/description (cut at 3,000 characters),
    every reviewable file of the **whole PR** (`diff.prFiles`, whatever the review's mode) with its +/−, the
    excluded files, the diff, and the latest earlier summary/risk of the PR (any review row with a risk) to
-   update. The diff is capped at `FIRST_LOOK_BUDGET.diffChars` (80,000): `renderFirstLookDiff` gives every
+   update. The diff is capped at `FIRST_LOOK_BUDGET.diffChars` (40,000): `renderFirstLookDiff` gives every
    file the same cap, the largest that fits (small files stay whole), cuts at line boundaries with a note,
-   leaves out files there is no room for (under 800 chars) and tells the model; the file list is always
+   leaves out files there is no room for (under 400 chars) and tells the model; the file list is always
    complete (named up to 400). Everything from the PR is fenced. `mockOutput` is `mockFirstLook`.
+   - *Wanted in seconds*: it is the first thing anyone sees of squash on a PR, so the call is kept small
+     (the budget above, a system prompt that says to skim and answer at once, the lightest reasoning the
+     model offers) and short: an attempt that gets no answer in 25 s is given up and tried **once** more with
+     the same prompt (`runFirstLook`; only a `timeout` is retried, never another error or an abort), so a
+     model that never answers holds the review up for at most 50 s. `run.ts` logs what it cost in time:
+     "first look in 6.2 s on codex gpt-… (attempt 1; … tokens), 9.8 s after the review started (check run
+     0.6 s, checkout 3.1 s, diff 0.1 s)" and "first look posted 10.9 s after the review started".
    - *Never fails the review*: any error but an abort is logged and the review goes on without it (its own
      summary and risk arrive at the end, as before). It runs **before** the review, not beside it: Codex
      serialises runs per provider, and the reviewer is given the result.

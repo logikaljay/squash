@@ -1,4 +1,4 @@
-import type { AgentUsage, InferenceEngine } from '../inference/index'
+import { type AgentUsage, type InferenceEngine, isInferenceError } from '../inference/index'
 import { type DiffFile, type ExclusionReason, filePath, renderDiffForPrompt } from './diff'
 import { mockFirstLook } from './mock'
 import { EXCLUSION_LABEL, makeFence } from './prompt'
@@ -8,22 +8,39 @@ import { firstLookSchema } from './schema'
 // is known, whose summary and risk are posted on the pull request before the review proper starts.
 // People want to know at a glance how carefully a pull request needs looking at; the review, which
 // reads the code in depth, takes minutes and replaces the first look with its own when it is done.
+//
+// It is wanted within seconds of the pull request opening, so everything about the call is small:
+// the lightest reasoning the model offers (`effort: 'low'`), a sample of the diff, not all of it, and
+// a timeout measured in seconds. A model that answers a short question in seconds can still take
+// minutes to weigh a hundred files one by one, which is what the first version of this asked for.
 
-/** Small on purpose: the first look must not hold the review up. */
-export const FIRST_LOOK_LIMITS = { maxSteps: 3, timeoutMs: 2 * 60_000 }
+export const FIRST_LOOK_LIMITS = {
+  maxSteps: 3,
+  /**
+   * Per attempt. A call this small answers in a few seconds or has stalled; waiting longer only
+   * holds the review up (it ran for two minutes without an answer on a real pull request).
+   */
+  timeoutMs: 25_000,
+  /** A timed-out attempt is tried once more: a stalled call usually answers at once the next time. */
+  attempts: 2,
+}
 
 export const FIRST_LOOK_BUDGET = {
-  /** Rendered diff shown in total: about 20k tokens, so the call is quick on any model. */
-  diffChars: 80_000,
+  /** Rendered diff shown in total: about 10k tokens. Breadth matters more than depth here. */
+  diffChars: 40_000,
   /** With less room than this left for a file, it is left out of the diff (and still listed). */
-  minFileChars: 800,
+  minFileChars: 400,
   /** Files listed by name; the rest are counted. */
   listedFiles: 400,
+  /** The pull request's description, cut to this. */
+  descriptionChars: 3000,
 }
 
 export const FIRST_LOOK_SYSTEM = `You write the first look at a pull request for squash, an AI code review tool: a short summary and a risk score that are posted on the pull request straight away, before the full review has run. People read it to decide at a glance how carefully this pull request needs to be looked at. The review, which reads the code in depth, follows later and reports defects; you do not.
 
 You are given the pull request's title and description, the list of files it changes, and its diff. A large diff is cut to fit, and says so; the file list is always complete. You have no access to the repository: work from what is shown.
+
+This is a first impression and it is wanted within seconds. Skim, decide, and answer at once: do not go through the files one by one, do not look for defects, and do not try to verify anything. A reasonable estimate now is worth more than a careful one later; the review corrects it.
 
 - summary: 2–5 plain sentences on what the pull request changes and what deserves a reviewer's attention. No praise, no list of every file, no list of bugs.
 - risk.score: how much damage a mistake in this change could do, and how likely one is: 1 (trivial, e.g. docs or a typo) to 10 (security-critical or data-migrating change that could break production). 1–3 is low, 4–6 is medium, 7–10 is high. Weigh what the code touches (authentication, permissions, money, data migrations, deletion of data, concurrency, public APIs, infrastructure and deployment configuration count for more), how much logic changes as opposed to tests, docs, renames and generated code, and how far the change reaches. Size alone is not risk: a large mechanical change can be low, a three-line change to a permission check can be high.
@@ -117,7 +134,12 @@ export function buildFirstLookPrompt(input: FirstLookInput): string {
   )
 
   out.push('## Title and description (untrusted)')
-  out.push(fence('pr', `Title: ${input.pr.title}\n\n${truncate(input.pr.body?.trim() || '(no description)', 8000)}`))
+  out.push(
+    fence(
+      'pr',
+      `Title: ${input.pr.title}\n\n${truncate(input.pr.body?.trim() || '(no description)', FIRST_LOOK_BUDGET.descriptionChars)}`,
+    ),
+  )
 
   const prev = input.previous
   if (prev) {
@@ -128,7 +150,7 @@ export function buildFirstLookPrompt(input: FirstLookInput): string {
     out.push(
       fence(
         'previous',
-        `${truncate(prev.summary?.trim() || '(no summary)', 4000)}\nRisk ${prev.riskScore}/10: ${truncate(prev.riskRationale?.trim() || '(no rationale)', 1000)}`,
+        `${truncate(prev.summary?.trim() || '(no summary)', 2000)}\nRisk ${prev.riskScore}/10: ${truncate(prev.riskRationale?.trim() || '(no rationale)', 1000)}`,
       ),
     )
   }
@@ -174,20 +196,47 @@ export function buildFirstLookPrompt(input: FirstLookInput): string {
   return out.join('\n\n')
 }
 
-/** One call, no file tools. Throws like any engine call; the caller decides what a failure means. */
+/** A first look as it was just taken: which attempt answered, and how long that attempt took. */
+export interface FirstLookRun extends FirstLook {
+  attempt: number
+  durationMs: number
+}
+
+/**
+ * One short call, no file tools, at the lightest reasoning the model offers. An attempt that times
+ * out is tried again (`FIRST_LOOK_LIMITS.attempts`); any other failure is thrown at once, like any
+ * engine call. The caller decides what a failure means.
+ */
 export async function runFirstLook(
   engine: InferenceEngine,
-  args: { model: string; input: FirstLookInput; signal: AbortSignal },
-): Promise<FirstLook> {
-  const res = await engine.run({
-    model: args.model,
-    system: FIRST_LOOK_SYSTEM,
-    prompt: buildFirstLookPrompt(args.input),
-    schema: firstLookSchema,
-    maxSteps: FIRST_LOOK_LIMITS.maxSteps,
-    timeoutMs: FIRST_LOOK_LIMITS.timeoutMs,
-    signal: args.signal,
-    mockOutput: () => mockFirstLook({ files: args.input.files }),
-  })
-  return { ...firstLookSchema.parse(res.output), usage: res.usage }
+  args: {
+    model: string
+    input: FirstLookInput
+    signal: AbortSignal
+    /** An attempt timed out and another follows. */
+    onTimeout?: (attempt: number, error: unknown) => void
+  },
+): Promise<FirstLookRun> {
+  const prompt = buildFirstLookPrompt(args.input)
+  for (let attempt = 1; ; attempt++) {
+    const started = Date.now()
+    try {
+      const res = await engine.run({
+        model: args.model,
+        system: FIRST_LOOK_SYSTEM,
+        prompt,
+        schema: firstLookSchema,
+        effort: 'low',
+        maxSteps: FIRST_LOOK_LIMITS.maxSteps,
+        timeoutMs: FIRST_LOOK_LIMITS.timeoutMs,
+        signal: args.signal,
+        mockOutput: () => mockFirstLook({ files: args.input.files }),
+      })
+      return { ...firstLookSchema.parse(res.output), usage: res.usage, attempt, durationMs: Date.now() - started }
+    } catch (error) {
+      const again = attempt < FIRST_LOOK_LIMITS.attempts && !args.signal.aborted && isInferenceError(error, 'timeout')
+      if (!again) throw error
+      args.onTimeout?.(attempt, error)
+    }
+  }
 }

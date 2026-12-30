@@ -24,6 +24,12 @@ import { guardedFetch } from './url-guard'
 // mode" — no tools, the JSON Schema in the system prompt, `response_format: json_object` when
 // accepted — and the answer is pulled out of the text. The decision is remembered per
 // (base URL, model). Without tools the model cannot explore the checkout; the prompt still has the diff.
+//
+// A call wanted in seconds (`AgentRequest.effort: "low"`) asks for low reasoning effort where the API
+// has a documented way to: `reasoning_effort` on OpenAI, `reasoning.effort` on OpenRouter. Models
+// that do not reason reject it on OpenAI; the call is then repeated without it, and that is
+// remembered per (base URL, model). Compatible endpoints are never sent it: too many reject
+// parameters they do not know.
 
 export type OpenAiKind = 'openai' | 'openrouter' | 'openai_compatible'
 
@@ -43,8 +49,12 @@ export interface OpenAiEngineOptions {
 type Mode = 'tools' | 'json' | 'json_plain'
 const modeCache = new Map<string, Mode>()
 
+/** (base URL, model) pairs that rejected a reasoning-effort parameter. */
+const effortRejected = new Set<string>()
+
 export function resetOpenAiModeCache(): void {
   modeCache.clear()
+  effortRejected.clear()
 }
 
 const NON_CHAT_MODEL =
@@ -216,7 +226,7 @@ export class OpenAiEngine implements InferenceEngine {
 
       let completion: ChatCompletion
       try {
-        completion = await this.complete(req.model, messages, toolsMode ? tools : null, mode, ctx)
+        completion = await this.complete(req.model, messages, toolsMode ? tools : null, mode, ctx, req.effort === 'low')
       } catch (error) {
         if (toolsMode && steps === 0 && looksLikeToolsUnsupported(error)) throw new ToolsUnsupported(usage)
         if (mode === 'json' && looksLikeResponseFormatUnsupported(error)) {
@@ -313,6 +323,7 @@ export class OpenAiEngine implements InferenceEngine {
     tools: ChatCompletionTool[] | null,
     mode: Mode,
     ctx: RunContext,
+    quick = false,
   ): Promise<ChatCompletion> {
     const params: Record<string, unknown> = { model, messages }
     if (tools) {
@@ -321,10 +332,24 @@ export class OpenAiEngine implements InferenceEngine {
     }
     if (mode === 'json') params.response_format = { type: 'json_object' }
     if (this.kind === 'openrouter') params.usage = { include: true }
-    return await this.client.chat.completions.create(params as unknown as ChatCompletionCreateParamsNonStreaming, {
-      signal: ctx.signal,
-      timeout: ctx.remainingMs,
-    })
+    const effortKey = `${this.baseURL}::${model}`
+    const withEffort = quick && this.kind !== 'openai_compatible' && !effortRejected.has(effortKey)
+    if (withEffort && this.kind === 'openrouter') params.reasoning = { effort: 'low' }
+    else if (withEffort) params.reasoning_effort = 'low'
+    const send = () =>
+      this.client.chat.completions.create(params as unknown as ChatCompletionCreateParamsNonStreaming, {
+        signal: ctx.signal,
+        timeout: ctx.remainingMs,
+      })
+    try {
+      return await send()
+    } catch (error) {
+      if (!withEffort || !looksLikeEffortUnsupported(error)) throw error
+      effortRejected.add(effortKey)
+      delete params.reasoning
+      delete params.reasoning_effort
+      return await send()
+    }
   }
 }
 
@@ -362,6 +387,13 @@ export function looksLikeResponseFormatUnsupported(error: unknown): boolean {
   const status = apiStatus(error)
   if (status === undefined || ![400, 404, 422, 501].includes(status)) return false
   return /response_format|json_object|json mode/i.test(apiMessage(error))
+}
+
+/** "This model takes no reasoning effort" (OpenAI: `Unsupported parameter: 'reasoning_effort' …`). */
+export function looksLikeEffortUnsupported(error: unknown): boolean {
+  const status = apiStatus(error)
+  if (status === undefined || ![400, 404, 422].includes(status)) return false
+  return /reasoning/i.test(apiMessage(error))
 }
 
 function parseArgs(raw: string | undefined): { ok: true; value: unknown } | { ok: false; error: string } {

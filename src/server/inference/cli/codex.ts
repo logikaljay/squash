@@ -14,6 +14,8 @@ import {
   makeTempHome,
   notInstalled,
   redact,
+  stopOr,
+  timeoutWithProgress,
 } from './common'
 import {
   buildCodexMcpConfig,
@@ -44,6 +46,9 @@ import { findExecutable, KeyedLock, runProcess } from './process'
 //                                             so the refreshed file can be captured after the run
 //     -c history.persistence="none"  -c check_for_update_on_startup=false  -c analytics.enabled=false
 //     -c project_doc_max_bytes=0              ignore the checkout's AGENTS.md (attacker-controlled)
+//     -c model_reasoning_effort="low"         only for a call wanted in seconds (`effort: 'low'`);
+//                                             otherwise the model's own default applies. Every model
+//                                             in the CLI's catalogue (`codex debug models`) has `low`
 //     -c shell_environment_policy.inherit="none"
 //     --disable shell_tool …                  no command execution at all (see below), no apps,
 //                                             plugins, multi-agent, memories, browser/computer use,
@@ -87,6 +92,8 @@ export interface CodexArgsInput {
   lastMessageFile: string
   /** `-c` overrides registering squash's workspace MCP server; empty when there is no checkout. */
   mcpConfig?: string[]
+  /** `AgentRequest.effort`: 'low' asks for the model's lightest reasoning. */
+  effort?: 'low'
 }
 
 /** argv for one `codex exec` run (prompt goes on stdin). Pure. */
@@ -101,6 +108,7 @@ export function buildCodexArgs(input: CodexArgsInput): string[] {
     'project_doc_max_bytes=0',
     'shell_environment_policy.inherit="none"',
     'tool_output_token_limit=25000',
+    ...(input.effort === 'low' ? ['model_reasoning_effort="low"'] : []),
   ]
   return [
     'exec',
@@ -207,6 +215,63 @@ export function parseCodexEvents(stdout: string): CodexParsed {
   }
   if (!out.completed && !out.error) out.error = lastError ?? 'codex exited without completing a turn'
   return out
+}
+
+/**
+ * How far a run had got, from the events printed so far: for the message of a timeout. Event types
+ * and the CLI's own error text only (never agent messages or tool results). Once the turn has
+ * started, only what the CLI said during it counts: what it prints while starting up (a feature
+ * it could not load, say) has nothing to do with a model that does not answer. Pure.
+ */
+export function describeCodexProgress(stdout: string): string {
+  let turnStarted = false
+  let answered = false
+  let lastError: string | null = null
+  let errors = 0
+  const items = new Map<string, number>()
+  for (const line of stdout.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('{')) continue
+    let event: Record<string, unknown>
+    try {
+      event = JSON.parse(trimmed) as Record<string, unknown>
+    } catch {
+      continue
+    }
+    if (event.type === 'turn.started') {
+      turnStarted = true
+      errors = 0
+      lastError = null
+    }
+    if (event.type === 'error' && typeof event.message === 'string') {
+      errors++
+      lastError = event.message
+    }
+    if (event.type === 'item.completed' || event.type === 'item.started') {
+      const item = (event.item ?? {}) as Record<string, unknown>
+      const type = typeof item.type === 'string' ? item.type : 'item'
+      if (type === 'error') {
+        if (event.type === 'item.completed' && typeof item.message === 'string') {
+          errors++
+          lastError = item.message
+        }
+        continue
+      }
+      if (type === 'agent_message') answered = true
+      if (event.type === 'item.completed') items.set(type, (items.get(type) ?? 0) + 1)
+    }
+  }
+  const did = [...items].map(([type, n]) => `${n} ${type}`).join(', ')
+  const state = !turnStarted
+    ? 'codex had not started the turn'
+    : answered
+      ? `codex had an answer but had not finished (${did})`
+      : did
+        ? `codex was still working: ${did}, no answer yet`
+        : 'codex was waiting for the model: nothing had come back'
+  return lastError
+    ? `${state}; ${errors} CLI ${errors === 1 ? 'notice' : 'notices'}, last: ${truncate(lastError, 120)}`
+    : state
 }
 
 function num(v: unknown): number {
@@ -324,6 +389,7 @@ export class CodexEngine implements InferenceEngine {
         schema: strictJsonSchema(output.json),
         workspaceDir: req.workspaceDir,
         maxSteps: req.maxSteps,
+        effort: req.effort,
         ctx,
       })
       if (!result.completed) throw classifyCliText(result.error ?? '')
@@ -338,7 +404,7 @@ export class CodexEngine implements InferenceEngine {
       if (!checked.ok) throw new InferenceError('invalid_output', checked.error)
       return { output: checked.value, usage: result.usage, steps: Math.max(1, result.turns), durationMs: ctx.elapsedMs }
     } catch (error) {
-      throw ctx.stopReason ?? error
+      throw stopOr(ctx.stopReason, error)
     } finally {
       ctx.dispose()
     }
@@ -351,6 +417,7 @@ export class CodexEngine implements InferenceEngine {
     schema: Record<string, unknown>
     workspaceDir: string | undefined
     maxSteps: number | undefined
+    effort?: 'low'
     ctx: RunContext
   }): Promise<{
     completed: boolean
@@ -395,7 +462,14 @@ export class CodexEngine implements InferenceEngine {
         try {
           proc = await runProcess({
             command: binary,
-            args: buildCodexArgs({ model: args.model, cwd, schemaFile, lastMessageFile, mcpConfig }),
+            args: buildCodexArgs({
+              model: args.model,
+              cwd,
+              schemaFile,
+              lastMessageFile,
+              mcpConfig,
+              effort: args.effort,
+            }),
             env: buildCodexEnv({ home: home.dir, parentEnv: this.parentEnv }),
             cwd,
             stdin: args.prompt,
@@ -405,7 +479,10 @@ export class CodexEngine implements InferenceEngine {
           // Whatever happened, keep the refreshed login (Codex rotates refresh tokens).
           await this.captureRefreshedAuth(authFile, authJson)
         }
-        args.ctx.throwIfStopped()
+        const stopped = args.ctx.stopReason
+        if (stopped) {
+          throw timeoutWithProgress(stopped, redact(describeCodexProgress(proc.stdout), secretsIn(authJson)))
+        }
         const parsed = parseCodexEvents(proc.stdout)
         this.options.onRunInfo?.({
           toolCalls: parsed.toolCalls,

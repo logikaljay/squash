@@ -52,6 +52,12 @@ export interface AgentRequest<T> {
   timeoutMs?: number
   signal?: AbortSignal
   /**
+   * `'low'`: the answer is wanted in seconds, so the engine asks for the lightest reasoning the
+   * model offers (no extended thinking, lowest effort). Left out, the engine reasons as deeply as
+   * it does for a review.
+   */
+  effort?: 'low'
+  /**
    * What the `mock` engine returns for this request (dev, tests, demos). Callers that want to work
    * without real inference supply it; every other engine ignores it.
    */

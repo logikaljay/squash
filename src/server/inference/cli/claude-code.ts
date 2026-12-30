@@ -5,7 +5,16 @@ import type { AgentRequest, AgentResult, AgentUsage, InferenceEngine, ModelInfo,
 import { extractJson, type JsonSchema, outputSchema, validateOutput } from '../output'
 import { RunContext } from '../run-context'
 import { runLimits, systemFor } from '../tools'
-import { baseChildEnv, type CliRunInfo, classifyCliText, makeTempHome, notInstalled, redact } from './common'
+import {
+  baseChildEnv,
+  type CliRunInfo,
+  classifyCliText,
+  makeTempHome,
+  notInstalled,
+  redact,
+  stopOr,
+  timeoutWithProgress,
+} from './common'
 import {
   buildClaudeMcpConfig,
   buildMcpLaunch,
@@ -30,6 +39,9 @@ import { findExecutable, type ProcessResult, runProcess } from './process'
 //     --model <id|alias>
 //     --system-prompt-file <file>                 our system prompt replaces Claude Code's
 //     --max-turns <n>                             same step cap as the API engines
+//     --effort low                                only for a call wanted in seconds (`effort: 'low'`):
+//                                                 the CLI sends `output_config.effort: low`; otherwise
+//                                                 the model's default effort applies
 //     --restricted                                no Bash/code tools, no WebFetch; ignores user/project/
 //                                                 local settings (so repo hooks, `env` blocks and
 //                                                 apiKeyHelper in .claude/settings*.json never load)
@@ -80,6 +92,8 @@ export interface ClaudeArgsInput {
   /** `--mcp-config` JSON for squash's workspace server; null when there is no checkout. */
   mcpConfig: string | null
   maxTurns: number
+  /** `AgentRequest.effort`: 'low' asks for the model's lightest reasoning. */
+  effort?: 'low'
 }
 
 /** argv for one headless run (prompt goes on stdin). Pure. */
@@ -97,6 +111,7 @@ export function buildClaudeArgs(input: ClaudeArgsInput): string[] {
     input.systemPromptFile,
     '--max-turns',
     String(input.maxTurns),
+    ...(input.effort === 'low' ? ['--effort', 'low'] : []),
     '--restricted',
     '--tools',
     '',
@@ -225,6 +240,35 @@ function readStream(stdout: string): ClaudeStream {
       .filter(Boolean)
   }
   return { result, info }
+}
+
+/**
+ * How far a run had got, from the stream so far: for the message of a timeout. Message types and
+ * counts only (never message content, which carries repository contents). Pure.
+ */
+export function describeClaudeProgress(stdout: string): string {
+  let started = false
+  let assistant = 0
+  let retries = 0
+  for (const line of stdout.split('\n')) {
+    const l = line.trim()
+    if (!l.startsWith('{')) continue
+    let m: Record<string, unknown>
+    try {
+      m = JSON.parse(l) as Record<string, unknown>
+    } catch {
+      continue
+    }
+    if (m.type === 'system' && m.subtype === 'init') started = true
+    if (m.type === 'system' && m.subtype === 'api_retry') retries++
+    if (m.type === 'assistant') assistant++
+  }
+  const state = !started
+    ? 'claude had not started'
+    : assistant
+      ? `claude was still working: ${assistant} model ${assistant === 1 ? 'message' : 'messages'}, no result yet`
+      : 'claude was waiting for the model: nothing had come back'
+  return retries ? `${state}; ${retries} API ${retries === 1 ? 'retry' : 'retries'}` : state
 }
 
 /** Parse `claude -p --output-format stream-json --verbose` (or `json`) stdout. Pure. */
@@ -376,6 +420,7 @@ export class ClaudeCodeEngine implements InferenceEngine {
         jsonSchema: output.json,
         workspaceDir: req.workspaceDir,
         maxSteps: req.maxSteps,
+        effort: req.effort,
         ctx,
       })
       if (!result.ok) throw result.error
@@ -383,7 +428,7 @@ export class ClaudeCodeEngine implements InferenceEngine {
       if (!checked.ok) throw new InferenceError('invalid_output', checked.error)
       return { output: checked.value, usage: result.usage, steps: result.turns, durationMs: ctx.elapsedMs }
     } catch (error) {
-      throw ctx.stopReason ?? error
+      throw stopOr(ctx.stopReason, error)
     } finally {
       ctx.dispose()
     }
@@ -396,6 +441,7 @@ export class ClaudeCodeEngine implements InferenceEngine {
     jsonSchema: JsonSchema | null
     workspaceDir: string | undefined
     maxSteps: number | undefined
+    effort?: 'low'
     ctx: RunContext
   }): Promise<ClaudeParsed> {
     const binary = this.resolveBinary()
@@ -432,6 +478,7 @@ export class ClaudeCodeEngine implements InferenceEngine {
         },
         mcpConfig,
         maxTurns: limits.maxSteps,
+        effort: args.effort,
       })
       // Without a checkout the CLI still needs a cwd: an empty dir inside the temp home.
       const cwd = workspaceDir ?? path.join(home.dir, 'tmp')
@@ -443,7 +490,8 @@ export class ClaudeCodeEngine implements InferenceEngine {
         stdin: args.prompt,
         signal: args.ctx.signal,
       })
-      args.ctx.throwIfStopped()
+      const stopped = args.ctx.stopReason
+      if (stopped) throw timeoutWithProgress(stopped, describeClaudeProgress(proc.stdout))
       const parsed = parseClaudeOutput(proc.stdout, redact(proc.stderr, [this.options.oauthToken]))
       this.options.onRunInfo?.(parsed.info)
       if (!parsed.ok) {

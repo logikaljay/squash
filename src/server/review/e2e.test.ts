@@ -1302,6 +1302,49 @@ describe('the first look', () => {
     ])
   })
 
+  test('a first look that gets no answer in time is tried once more, and then posted before the review', async () => {
+    const head = openPr()
+    await handlePullRequestEvent(prEvent(s, 'opened', { headSha: head }))
+    let calls = 0
+    h.firstLookRun = async (req) => {
+      if (++calls === 1) throw new InferenceError('timeout', 'timed out after 25 s')
+      return req.mockOutput?.()
+    }
+    let stickyDuring = 'unset'
+    h.engineRun = async (req) => {
+      stickyDuring = sticky()
+      return req.mockOutput?.()
+    }
+    await runJobs()
+    expect(h.firstLooks).toHaveLength(2)
+    // a quick call both times: low effort and a timeout counted in seconds
+    for (const look of h.firstLooks) expect(look).toMatchObject({ effort: 'low', timeoutMs: 25_000 })
+    expect(h.firstLooks[1]?.prompt).toBe(h.firstLooks[0]?.prompt as string)
+    expect(stickyDuring).toContain(lead(head))
+    expect(stickyDuring).toMatch(/\*\*(Low|Medium|High) risk\*\* \(\d+\/10\)\./)
+    expect(h.requests[0]?.prompt).toContain('already posted')
+    // the review itself is asked nothing about effort: it reasons as deeply as before
+    expect(h.requests[0]?.effort).toBeUndefined()
+    expect(allReviews()[0]).toMatchObject({ status: 'completed', findingsCount: 2, outputTokens: 321 * 2 })
+  })
+
+  test('a first look that never answers holds the review up for two short attempts, not more', async () => {
+    await handlePullRequestEvent(prEvent(s, 'opened', { headSha: openPr() }))
+    h.firstLookRun = async () => {
+      throw new InferenceError(
+        'timeout',
+        'timed out after 25 s (codex was waiting for the model: nothing had come back)',
+      )
+    }
+    await runJobs()
+    expect(h.firstLooks).toHaveLength(2)
+    expect(h.requests).toHaveLength(1)
+    expect(h.requests[0]?.prompt).not.toContain('already posted')
+    const r = allReviews()[0]
+    expect(r).toMatchObject({ status: 'completed', findingsCount: 2, outputTokens: 321 })
+    expect(sticky()).toContain(r?.summary as string)
+  })
+
   test('with the PR summary and the risk score both off there is no first look', async () => {
     writeSettingsOverrides({
       teamId: s.team.id,

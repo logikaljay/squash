@@ -426,6 +426,10 @@ const save = useAction(updateSettings, { success: 'Settings saved' })
   `humanMessage(e)` is safe to show users.
 - Pass `mockOutput` in every `AgentRequest`: it is what the `mock` provider returns in dev, tests and the seed demo.
   Mock providers only work when `NODE_ENV=test` or `SQUASH_DEV_AUTH=1` (never in a build).
+- A call whose answer is wanted in seconds passes `effort: 'low'` (architecture §8): each engine then asks for
+  the lightest reasoning its model has. Don't send provider-specific reasoning settings from outside the engines.
+- A CLI engine's `timeout` says how far the CLI had got (`timeoutWithProgress` / `stopOr` in `cli/common.ts`):
+  event counts and CLI notices only. Never put model or repository text in an error message.
 - Never make real inference calls in tests. `src/server/inference/testing.ts` has a scripted fake HTTP server plus
   recorded-shape Anthropic SSE / OpenAI responses; CLI engines take a `binary` path, so a shell script works as a fake.
 - Provider credentials are write-only: use `providerActions` / `ProviderSummary` (masked `credentialHint`), never
@@ -479,7 +483,10 @@ const save = useAction(updateSettings, { success: 'Settings saved' })
 - The first look (`review/first-look.ts`, architecture §9.3b) is one tool-less call right after the diff whose
   risk and summary are written on the `reviews` row and posted (sticky comment with a "review in progress" line,
   check run title) before the review proper; the review's own replace them at publish. It must never fail a
-  review (errors are logged; aborts propagate) and is not repeated on a retry (`storedFirstLook`). Any path that
+  review (errors are logged; aborts propagate) and is not repeated on a retry (`storedFirstLook`). It is wanted
+  within seconds: `effort: 'low'`, a small prompt (`FIRST_LOOK_BUDGET`) and `FIRST_LOOK_LIMITS` (25 s an attempt,
+  two attempts, only a timeout is tried again); keep anything you add to it that cheap. The log line "first look
+  in … s … (check run …, checkout …, diff …)" says where the seconds went. Any path that
   ends a review without publishing goes through `settleStickyComment`, so that line never outlives the review.
   Risk levels and their wording come from `src/lib/risk.ts` and `renderRisk`; don't format a risk elsewhere.
   In tests the harness keeps first-look calls apart: `h.firstLooks` / `h.firstLookRun`, so `h.requests` and

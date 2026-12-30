@@ -226,6 +226,58 @@ describe('degrading', () => {
   })
 })
 
+describe('a call wanted in seconds', () => {
+  const answer = () => openAiCompletion({ toolCalls: [{ id: 'c1', name: 'submit_result', arguments: valid }] })
+
+  test('OpenAI is asked for low reasoning effort; a review is not', async () => {
+    const { engine, server } = setup([answer(), answer()], 'openai')
+    await engine.run({ ...baseReq, model: 'gpt-6.2', effort: 'low' })
+    expect(body(server, 0).reasoning_effort).toBe('low')
+    await engine.run({ ...baseReq, model: 'gpt-6.2' })
+    expect(body(server, 1).reasoning_effort).toBeUndefined()
+  })
+
+  test('a model that takes no reasoning effort: the call is repeated without it, and that is remembered', async () => {
+    const { engine, server } = setup(
+      [
+        openAiError(400, "Unsupported parameter: 'reasoning_effort' is not supported with this model.", {
+          code: 'unsupported_parameter',
+        }),
+        answer(),
+        answer(),
+      ],
+      'openai',
+    )
+    const first = await engine.run({ ...baseReq, model: 'gpt-4.1', effort: 'low' })
+    expect(first.output).toEqual(valid as z.infer<typeof schema>)
+    expect(body(server, 0).reasoning_effort).toBe('low')
+    expect(body(server, 1).reasoning_effort).toBeUndefined()
+    await engine.run({ ...baseReq, model: 'gpt-4.1', effort: 'low' })
+    expect(server.requests).toHaveLength(3)
+    expect(body(server, 2).reasoning_effort).toBeUndefined()
+  })
+
+  test('any other 400 is not mistaken for it', async () => {
+    const { engine, server } = setup([openAiError(400, 'context length exceeded')], 'openai')
+    const error = await engine.run({ ...baseReq, effort: 'low' }).catch((e) => e)
+    expect(error.kind).toBe('bad_request')
+    expect(server.requests).toHaveLength(1)
+  })
+
+  test('OpenRouter takes it as reasoning.effort; a compatible endpoint is never sent it', async () => {
+    const router = setup([answer()], 'openrouter')
+    await router.engine.run({ ...baseReq, effort: 'low' })
+    expect(body(router.server, 0).reasoning).toEqual({ effort: 'low' })
+    expect(body(router.server, 0).reasoning_effort).toBeUndefined()
+    router.server.stop()
+
+    const compatible = setup([answer()])
+    await compatible.engine.run({ ...baseReq, effort: 'low' })
+    expect(body(compatible.server, 0).reasoning).toBeUndefined()
+    expect(body(compatible.server, 0).reasoning_effort).toBeUndefined()
+  })
+})
+
 describe('OpenRouter', () => {
   test('asks for usage accounting and surfaces cost', async () => {
     const { engine, server } = setup(

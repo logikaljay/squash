@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import type { AgentRequest, InferenceEngine } from '../inference/index'
+import { type AgentRequest, type InferenceEngine, InferenceError } from '../inference/index'
 import { type DiffFile, parseUnifiedDiff } from './diff'
 import {
   buildFirstLookPrompt,
@@ -138,8 +138,34 @@ describe('renderFirstLookDiff', () => {
   })
 })
 
+describe('the size of the call', () => {
+  test('a hundred changed files still make a prompt of about ten thousand tokens', () => {
+    // The pull request this was tuned on: 108 files, each with more diff than its share.
+    const files = Array.from({ length: 108 }, (_, i) => added(`packages/app/src/module-${i}/file.ts`, 60))
+    const p = buildFirstLookPrompt({ ...input, files, excluded: [] })
+    expect(p.length).toBeLessThan(FIRST_LOOK_BUDGET.diffChars + 20_000)
+    expect(p.length).toBeLessThan(60_000)
+    // breadth over depth: nearly every file is seen in part, and every one is listed
+    const shown = p.split('\n').filter((l) => l.startsWith('### packages/app/src/module-')).length
+    expect(shown).toBeGreaterThanOrEqual(90)
+    expect(p).toContain('- packages/app/src/module-107/file.ts [added] (+60 −0)')
+    expect(p).toContain('The diff above is cut to fit:')
+  })
+
+  test('a long description is cut', () => {
+    const p = buildFirstLookPrompt({ ...input, pr: { ...input.pr, body: 'word '.repeat(5000) } })
+    expect(p.length).toBeLessThan(FIRST_LOOK_BUDGET.descriptionChars + 3000)
+  })
+
+  test('the model is told to answer at once', () => {
+    expect(FIRST_LOOK_SYSTEM).toContain('wanted within seconds')
+    expect(FIRST_LOOK_SYSTEM).toContain('do not go through the files one by one')
+  })
+})
+
 describe('runFirstLook', () => {
-  test('is one short call without file tools, and the mock provider answers it', async () => {
+  /** An engine that answers each call with the next entry: an error to throw, or "ok". */
+  function scripted(script: Array<'ok' | Error>) {
     const seen: AgentRequest<unknown>[] = []
     const engine: InferenceEngine = {
       kind: 'mock',
@@ -147,6 +173,8 @@ describe('runFirstLook', () => {
       test: async () => ({ ok: true }),
       async run<T>(req: AgentRequest<T>) {
         seen.push(req as AgentRequest<unknown>)
+        const next = script[seen.length - 1] ?? 'ok'
+        if (next !== 'ok') throw next
         return {
           output: req.schema.parse(await req.mockOutput?.()),
           usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.01 },
@@ -155,6 +183,12 @@ describe('runFirstLook', () => {
         }
       },
     }
+    return { engine, seen }
+  }
+  const timeout = () => new InferenceError('timeout', 'timed out after 25 s')
+
+  test('is one short call without file tools, at low effort, and the mock provider answers it', async () => {
+    const { engine, seen } = scripted([])
     const signal = new AbortController().signal
     const look = await runFirstLook(engine, { model: 'm', input, signal })
     expect(seen).toHaveLength(1)
@@ -162,16 +196,68 @@ describe('runFirstLook', () => {
       model: 'm',
       system: FIRST_LOOK_SYSTEM,
       schema: firstLookSchema,
+      effort: 'low',
       maxSteps: FIRST_LOOK_LIMITS.maxSteps,
       timeoutMs: FIRST_LOOK_LIMITS.timeoutMs,
       signal,
     })
     expect(seen[0]?.workspaceDir).toBeUndefined()
-    expect(FIRST_LOOK_LIMITS.timeoutMs).toBeLessThanOrEqual(2 * 60_000)
+    // seconds, not minutes: the review waits for this
+    expect(FIRST_LOOK_LIMITS.timeoutMs).toBeLessThanOrEqual(30_000)
+    expect(FIRST_LOOK_LIMITS.timeoutMs * FIRST_LOOK_LIMITS.attempts).toBeLessThanOrEqual(60_000)
+    expect(look.attempt).toBe(1)
     // a session file makes the mock estimate higher than the size alone would
     expect(look.risk.score).toBe(4)
     expect(look.risk.rationale).toContain('src/auth/session.ts')
     expect(look.summary).toContain('First look by the mock provider')
     expect(look.usage).toEqual({ inputTokens: 10, outputTokens: 5, costUsd: 0.01 })
+  })
+
+  test('an attempt that times out is tried once more, with the same prompt', async () => {
+    const { engine, seen } = scripted([timeout()])
+    const timeouts: number[] = []
+    const look = await runFirstLook(engine, {
+      model: 'm',
+      input,
+      signal: new AbortController().signal,
+      onTimeout: (n) => timeouts.push(n),
+    })
+    expect(seen).toHaveLength(2)
+    expect(seen[1]?.prompt).toBe(seen[0]?.prompt as string)
+    expect(timeouts).toEqual([1])
+    expect(look.attempt).toBe(2)
+    expect(look.risk.score).toBe(4)
+  })
+
+  test('two timeouts and it gives up', async () => {
+    const { engine, seen } = scripted([timeout(), timeout()])
+    const run = runFirstLook(engine, { model: 'm', input, signal: new AbortController().signal })
+    await expect(run).rejects.toMatchObject({ kind: 'timeout' })
+    expect(seen).toHaveLength(FIRST_LOOK_LIMITS.attempts)
+  })
+
+  test('any other failure is not tried again', async () => {
+    for (const error of [
+      new InferenceError('rate_limited', '429'),
+      new InferenceError('auth', '401'),
+      new InferenceError('invalid_output', 'no JSON'),
+      new Error('boom'),
+    ]) {
+      const { engine, seen } = scripted([error])
+      await expect(runFirstLook(engine, { model: 'm', input, signal: new AbortController().signal })).rejects.toBe(
+        error,
+      )
+      expect(seen).toHaveLength(1)
+    }
+  })
+
+  test('a cancelled review does not try again', async () => {
+    const controller = new AbortController()
+    const { engine, seen } = scripted([timeout()])
+    controller.abort()
+    await expect(runFirstLook(engine, { model: 'm', input, signal: controller.signal })).rejects.toMatchObject({
+      kind: 'timeout',
+    })
+    expect(seen).toHaveLength(1)
   })
 })

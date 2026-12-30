@@ -293,6 +293,23 @@ describe('errors', () => {
     expect(body(server, 1).output_config).toEqual({ effort: 'high' })
   })
 
+  test('a call wanted in seconds asks for low effort and no extended thinking', async () => {
+    const answer = () => anthropicSse([{ type: 'tool_use', id: 't', name: 'submit_result', input: valid }])
+    const { engine, server } = setup([answer(), answer(), answer()])
+    await engine.run({ ...baseReq, effort: 'low' })
+    // `thinking` is left out, never sent as "disabled": current models reject that
+    expect(body(server, 0).thinking).toBeUndefined()
+    expect(body(server, 0).output_config).toEqual({ effort: 'low' })
+    // a model without the effort setting gets neither, as before
+    await engine.run({ ...baseReq, model: 'claude-haiku-4-5', effort: 'low' })
+    expect(body(server, 1).thinking).toBeUndefined()
+    expect(body(server, 1).output_config).toBeUndefined()
+    // and the next ordinary call reasons at full depth again
+    await engine.run(baseReq)
+    expect(body(server, 2).thinking).toEqual({ type: 'adaptive' })
+    expect(body(server, 2).output_config).toEqual({ effort: 'high' })
+  })
+
   test('legacy models get no thinking or effort', async () => {
     const { engine, server } = setup([
       anthropicSse([{ type: 'tool_use', id: 't', name: 'submit_result', input: valid }]),

@@ -103,6 +103,23 @@ export function classifyCliText(text: string, status?: number | null): Inference
   return new InferenceError('unavailable', message, { status: status ?? undefined })
 }
 
+/**
+ * A timeout that also says how far the CLI had got when it was stopped, so a slow model, a model
+ * that never answered and a connection that kept dropping can be told apart in the log. `progress`
+ * must be built from event types and the CLI's own error text only, never from model output or
+ * tool results (those carry repository contents).
+ */
+export function timeoutWithProgress(reason: InferenceError, progress: string): InferenceError {
+  if (reason.kind !== 'timeout' || !progress) return reason
+  return new InferenceError('timeout', `${reason.message} (${truncate(progress, 240)})`)
+}
+
+/** What a CLI engine's `run` rethrows: a timeout keeps the progress attached to it. */
+export function stopOr(stopReason: InferenceError | null, error: unknown): unknown {
+  if (error instanceof InferenceError && error.kind === 'timeout' && stopReason?.kind === 'timeout') return error
+  return stopReason ?? error
+}
+
 export function notInstalled(binary: string, kind: 'claude_code' | 'codex'): InferenceError {
   const how =
     kind === 'claude_code'
