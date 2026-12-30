@@ -6,11 +6,12 @@ In short:
 
 1. GitHub sends squash a webhook: a PR was opened, pushed to, marked ready for review, or someone commented `@squash review`.
 2. squash decides whether to review, using the repository's settings.
-3. It checks out the PR's code (read-only, never executed) and works out the diff. A [large PR](#large-pull-requests) stops here unless someone asked for the review: it waits for `@squash review`.
-4. It collects the rules that apply to the changed files.
-5. A model reviews the change, exploring the checkout as it goes, and returns findings.
-6. squash filters the findings, then posts a review with inline comments, a summary comment and a check run.
-7. Later pushes are reviewed incrementally, and findings are marked resolved when they get fixed.
+3. It checks out the PR's code (read-only, never executed) and works out the diff.
+4. It takes a [first look](#the-first-look): one short model call on the diff, whose risk level and summary are on the PR before the review starts. A [large PR](#large-pull-requests) stops here unless someone asked for the review: it waits for `@squash review`.
+5. It collects the rules that apply to the changed files.
+6. A model reviews the change, exploring the checkout as it goes, and returns findings.
+7. squash filters the findings, then posts a review with inline comments, updates the summary comment and completes the check run.
+8. Later pushes are reviewed incrementally, and findings are marked resolved when they get fixed.
 
 ## Which pull requests get reviewed
 
@@ -100,6 +101,24 @@ The reviewer still has the whole checkout to read, and it updates the PR's summa
 
 With incremental reviews off, every review covers the whole PR. Findings squash has already reported are never posted again either way.
 
+## The first look
+
+A review takes minutes. Knowing how carefully a PR needs to be looked at shouldn't. So as soon as squash has the diff, it makes one short model call, without file tools, that returns a summary of the PR and a risk score, and it posts them before the review proper starts:
+
+- the summary comment appears with the risk first, in one of three levels ("**Medium risk** (5/10). Rewrites how sessions are checked."), then the summary, then "**Review in progress** on `abc1234`: squash posts its findings when it's done.";
+- the `squash` check on the commit says it for as long as the review runs: "Medium risk (5/10) · reviewing…";
+- in squash, the review's page and the lists of reviews show the risk and summary while the review is still running.
+
+Low is 1–3, medium 4–6 and high 7–10. The score is about how much damage a mistake in the change could do and how likely one is: what the code touches (authentication, permissions, money, data migrations, concurrency, public APIs, deployment configuration) and how much logic changes, not how many lines. The model is told not to take the PR description's word for it.
+
+The first look is given the PR's title and description, the list of every changed file with its size, and the diff of the whole PR, also when the review itself is incremental. A diff over about 80,000 characters is cut to fit: every file gets the same share, small files stay whole, and the model is told what it wasn't shown. On a later push it also gets the previous summary and risk, so the score moves only when the new commits give a reason.
+
+When the review finishes, its own summary and risk replace the first look in the same comment. The reviewer has read the code by then, and it is given the first look to refine rather than reword, so the two usually agree. If the review fails, is cancelled or is replaced by a newer one, the comment keeps the first look and says what happened in place of "in progress".
+
+The first look follows the review's triggers: it runs when a review runs (a PR opened or pushed to, or `@squash review`), so not on drafts, and in **Manual only** mode not until someone asks. A [large PR waiting for a request](#large-prs-wait-for-a-request) gets one anyway, since that is when it is most useful. A PR [over the review limit](#the-limit-is-about-cost) doesn't.
+
+It uses the review's model, and its tokens are added to the review's. It runs only when **PR summary** or **Risk score** is on. If the call fails, the review carries on and brings its own summary and risk at the end, as it did before there was a first look.
+
 ## Large pull requests
 
 squash reviews large pull requests instead of refusing them, but only when someone asks: a review in parts costs many times an ordinary one, and a work-in-progress branch gets pushed to all the time.
@@ -108,10 +127,10 @@ squash reviews large pull requests instead of refusing them, but only when someo
 
 If reviewing the PR **as a whole** would take more than one part, opening it, reopening it, marking it ready for review and pushing to it do not start a review, however small the push. `@squash review` on the PR, or **Review now** / **Review again** in squash, always does (up to the [limit for explicit requests](#the-limit-is-about-cost)). A PR that grows past the line, or shrinks back under it, follows the rule at its next push.
 
-Deciding costs a fetch and a diff, never a model call: squash checks the PR out as usual, counts the changed lines of the files it would review, and works out the parts. When it holds a review back it says so once, where the author looks:
+Deciding costs a fetch, a diff and the [first look](#the-first-look), never a review: squash checks the PR out as usual, counts the changed lines of the files it would review, and works out the parts. When it holds a review back it says so once, where the author looks:
 
 - the `squash` check on that commit concludes as **skipped**: "Not reviewed automatically: large PR (52,310 lines, 15 parts)";
-- the summary comment gets a note at the top: "**squash reviews large pull requests only when asked.** This one changes 52,310 lines in 238 files that squash reviews (lockfiles, generated, vendored and deleted files don't count), which takes 15 parts, so it isn't reviewed automatically when it's opened or pushed to. When it's ready for review, comment `@squash review`." If squash reviewed the PR before, the note adds that asking again reviews only what changed since (and how much that is), and the earlier summary, risk score and counts stay below it.
+- the summary comment gets a note at the top: "**squash reviews large pull requests only when asked.** This one changes 52,310 lines in 238 files that squash reviews (lockfiles, generated, vendored and deleted files don't count), which takes 15 parts, so it isn't reviewed automatically when it's opened or pushed to. When it's ready for review, comment `@squash review`." If squash reviewed the PR before, the note adds that asking again reviews only what changed since (and how much that is). Below the note come the first look's risk and summary of the PR as it is now, and the counts of findings from earlier reviews. (Without a first look, an earlier review's summary and risk stay below the note.)
 
 Later pushes edit the same note (no new comment, no notification), and in squash the PR has one **Large PR: waiting for a request** row that follows it, with a **Review now** button for admins.
 
@@ -184,7 +203,7 @@ What the reviewer receives:
 - the open findings from earlier squash reviews of this PR, so it can report them fixed instead of repeating them,
 - the list of changed files it isn't shown, and why,
 - the numbered diff,
-- in incremental mode, the previous summary and risk score,
+- the summary and risk the [first look](#the-first-look) already posted, to refine (without one, an incremental review gets the previous review's summary and risk score),
 - read access to the checkout through three tools: read a file, list a directory, grep.
 
 The tools are the same for every provider, including the Claude and ChatGPT subscriptions, whose own built-in tools are switched off (see [providers](providers.md#claude-subscription)). They refuse anything outside the checkout, symlinks that lead out of it, and files that look like credentials.
@@ -202,7 +221,7 @@ Severity, as the reviewer is told to use it:
 | Medium | Incorrect behaviour on an edge case a real user or caller can hit |
 | Low | A genuine defect with minor impact. Used sparingly |
 
-The reviewer also gives each finding a confidence (its estimate that the author will agree and fix it), a summary of the PR, and a 1–10 risk score with a one-line rationale.
+The reviewer also gives each finding a confidence (its estimate that the author will agree and fix it), a summary of the PR, and a 1–10 risk score with a one-line rationale. Those two replace the first look's when the review is posted.
 
 ## What squash does with the answer
 
@@ -224,13 +243,13 @@ Before anything is posted, squash filters the findings. This step doesn't involv
 
 **No findings, no review.** squash doesn't post "looks good to me".
 
-**A summary comment.** One comment per PR, edited in place on every review rather than posted again. It contains the summary (if **PR summary** is on), the risk score and rationale (if **Risk score** is on), and the count of open and resolved findings. With both turned off there's no summary comment, except for the "over the review limit" and [large PR](#large-prs-wait-for-a-request) notices and the list of files a [partial review](#large-pull-requests) could not cover, which are always shown. A large PR's note is added above an earlier summary, which stays until the next review replaces the comment. A review in parts says so in the comment's footer ("Last reviewed `abc1234` in 14 parts"). If someone deletes it, squash creates a new one next time.
+**A summary comment.** One comment per PR, edited in place rather than posted again. It contains the risk (if **Risk score** is on): the level, the score and why; then the summary (if **PR summary** is on), and the count of open and resolved findings. It is first written by the [first look](#the-first-look), saying the review is in progress, and rewritten when the review is done. With both settings turned off there's no summary comment, except for the "over the review limit" and [large PR](#large-prs-wait-for-a-request) notices and the list of files a [partial review](#large-pull-requests) could not cover, which are always shown. A large PR's note goes above the first look. A review in parts says so in the comment's footer ("Last reviewed `abc1234` in 14 parts"). If someone deletes it, squash creates a new one next time.
 
 **A check run** called `squash` on the reviewed commit:
 
 | Conclusion | When |
 | --- | --- |
-| In progress | The review is running. Retries after a provider error say so, and a review in parts says how many parts are done |
+| In progress | The review is running. Once the [first look](#the-first-look) is in, the title leads with the risk ("Medium risk (5/10) · reviewing…"). Retries after a provider error say so, and a review in parts says how many parts are done |
 | Success | No open findings on the PR ("No issues found"), including a push with nothing new to review |
 | Neutral | There are open findings, the review failed ("Review failed", with the reason), or a review in parts could not cover every part ("Partly reviewed: …") |
 | Skipped | A [large PR](#large-prs-wait-for-a-request) waiting for a request ("Not reviewed automatically: large PR (52,310 lines, 15 parts)"), a push made while a large review of an earlier commit was running ("Not reviewed: an earlier commit was still being reviewed"), the PR is over the instance's review limit ("Over the review limit (61,234 of 40,000 lines)"), or its diff is over 16 MB ("Too large to review") |
@@ -284,7 +303,7 @@ Every reason squash doesn't review a pull request, and what it tells you.
 | Reason in squash | What happened | What you see on GitHub |
 | --- | --- | --- |
 | No model configured | No model is set for this repository at any level, or the provider it used was deleted | Nothing, unless someone asked with `@squash review`: then a reply with a link to the settings. The overview also warns about watched repositories without a model |
-| Large PR: waiting for a request | An automatic trigger on a PR squash would review in more than one part. One row per PR, refreshed on every push | A note in the summary comment with the PR's size and what to type; the check concludes as skipped |
+| Large PR: waiting for a request | An automatic trigger on a PR squash would review in more than one part. One row per PR, refreshed on every push | A note in the summary comment with the PR's size and what to type, above the first look's risk and summary; the check concludes as skipped |
 | Earlier review still running | A push arrived while a review in parts of an earlier commit was running | The check concludes as skipped; the summary comment says squash is still reviewing the earlier commit |
 | Diff too large | Over the instance's review limit: more than 100,000 changed lines when someone asked (40,000 for automatic reviews, with `SQUASH_REVIEW_LARGE_PRS=auto`), counted in files squash reviews; both are settings. Or a diff over 16 MB, more than squash reads into memory | A note in the summary comment saying which limit, and how big the PR is; the check concludes as skipped |
 | Nothing to review | Only lockfiles, generated, vendored or binary files changed, or the push only merged the base branch | The check concludes "Nothing new to review" |
@@ -323,8 +342,8 @@ Every setting has a team default (**Settings → Review defaults**, and the mode
 | Trigger | Every push | When squash reviews on its own: **Every push** (opened, reopened, marked ready for review, and every push), **Once per PR** (the first of those events only), or **Manual only** (never; comment `@squash review`). [Large PRs](#large-prs-wait-for-a-request) wait for `@squash review` in every mode. See [triggers](#triggers) |
 | Review draft PRs | Off | Off: drafts wait until they're marked ready for review. On: drafts are reviewed like any other PR. `@squash review` works on drafts either way |
 | Incremental reviews | On | On: after the first review, squash reviews only what changed since its last review, and falls back to a full review after a rebase or force-push. Off: every review covers the whole PR. Already-reported findings are never repeated either way |
-| PR summary | On | Includes a short summary of the PR in squash's summary comment |
-| Risk score | On | Includes a 1–10 risk score with a one-line rationale in the summary comment. With both this and **PR summary** off, there's no summary comment at all (except the "too large" note) |
+| PR summary | On | Includes a short summary of the PR in squash's summary comment, from the [first look](#the-first-look) on |
+| Risk score | On | Includes the risk in the summary comment and the check run: low, medium or high, the 1–10 score and a one-line rationale. With both this and **PR summary** off, there's no summary comment at all (except the "too large" note) and no first look |
 | Suggest rules | Off | When a PR closes, squash proposes up to three rules from the feedback on it, for an admin to accept. Costs one model call per closed PR that had feedback. See [learned rules](rules.md#learned-rules) |
 | Model | None | The provider and model that review this repository's PRs. Without one, nothing is reviewed. If the provider is deleted, the setting becomes "no model"; it does not fall back to a parent's model. See [providers](providers.md#choosing-the-model-for-a-repository) |
 

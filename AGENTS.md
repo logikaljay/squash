@@ -469,12 +469,21 @@ const save = useAction(updateSettings, { success: 'Settings saved' })
   `lastReviewedSha`. Tests that need in-process part retries to be fast shorten `PART_RUN.backoffMs` (restore it).
 - Large PRs wait for an explicit request (`review/large.ts`, `SQUASH_REVIEW_LARGE_PRS`, default `request`): an
   automatic trigger on a PR whose **whole** diff plans to more than one part is held back in the `review.run` job
-  after the fetch and diff, before any model call (`skipReason` `large_pr`; `large_review_running` when a large
-  review of an earlier commit is still running, decided without a fetch). Held rows go through
-  `recordHeldBack` (one refreshed row per PR, re-reads the trigger so a racing `@squash review` wins); the notice is
-  spliced into the sticky comment with `withSummaryNotice` (keeps an earlier summary). `@squash review` on a head
+  after the fetch, the diff and the first look, before any review call (`skipReason` `large_pr`;
+  `large_review_running` when a large review of an earlier commit is still running, decided without a fetch or
+  a model call). Held rows go through `recordHeldBack` (one refreshed row per PR, re-reads the trigger so a racing
+  `@squash review` wins; keeps the first look's summary, risk and tokens); the notice goes above the first look, or
+  without one is spliced into the sticky comment with `withSummaryNotice` (keeps an earlier summary). `@squash review` on a head
   whose automatic review is pending upgrades it (`upgradeToManual`) instead of being absorbed. E2E tests of large
   PRs ask for the review (`askForReview` in `review/e2e.test.ts`), or set `SQUASH_REVIEW_LARGE_PRS=auto`.
+- The first look (`review/first-look.ts`, architecture §9.3b) is one tool-less call right after the diff whose
+  risk and summary are written on the `reviews` row and posted (sticky comment with a "review in progress" line,
+  check run title) before the review proper; the review's own replace them at publish. It must never fail a
+  review (errors are logged; aborts propagate) and is not repeated on a retry (`storedFirstLook`). Any path that
+  ends a review without publishing goes through `settleStickyComment`, so that line never outlives the review.
+  Risk levels and their wording come from `src/lib/risk.ts` and `renderRisk`; don't format a risk elsewhere.
+  In tests the harness keeps first-look calls apart: `h.firstLooks` / `h.firstLookRun`, so `h.requests` and
+  `h.engineRun` stay the review's own.
 - A running review in parts is marked in-process (`markRunningReviewLarge`): a push never aborts, carries or
   supersedes it (`PendingReview.large`, `TriggerDecision.alongside`; the new review gets the `pr:<id>:alongside`
   dedupe key). At publish it is posted on its own commit with `ReviewContext.behind` (all wording in

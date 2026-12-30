@@ -59,6 +59,10 @@ export const reviewOutputSchema = z.object({
 /** A large review's parts combined (architecture §9.3a): one summary and risk for the whole PR. */
 export const combinedSummarySchema = z.object({ summary: summaryField, risk: riskField })
 
+/** The first look (architecture §9.3b): a summary and risk from the diff alone, before the review. */
+export const firstLookSchema = z.object({ summary: summaryField, risk: riskField })
+
 export type CombinedSummary = z.infer<typeof combinedSummarySchema>
+export type FirstLookOutput = z.infer<typeof firstLookSchema>
 export type ReviewFindingOutput = z.infer<typeof reviewFindingSchema>
 export type ReviewOutput = z.infer<typeof reviewOutputSchema>

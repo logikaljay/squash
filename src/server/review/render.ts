@@ -1,4 +1,5 @@
 import { SEVERITY_RANK, type Severity } from '@/lib/enums'
+import { clampRisk, RISK_LEVEL_LABELS, riskLevel } from '@/lib/risk'
 import type { OverCeiling } from './ceiling'
 import type { ExclusionReason } from './diff'
 
@@ -280,6 +281,11 @@ export interface SummaryArgs {
   openSeverities: Severity[]
   resolvedCount: number
   ctx: ReviewContext | null
+  /**
+   * Set for the first look (architecture §9.3b): the summary and risk are posted while the review of
+   * `headSha` is still running, and the comment says so until that review replaces it.
+   */
+  reviewing?: { headSha: string; detailsUrl: string | null } | null
 }
 
 /**
@@ -290,11 +296,55 @@ export interface SummaryArgs {
  */
 export const SIGNATURE = '[squash](https://github.com/logikaljay/squash), self-hosted AI code review'
 
-export function riskLabel(score: number): string {
-  if (score <= 3) return 'low'
-  if (score <= 6) return 'moderate'
-  if (score <= 8) return 'high'
-  return 'very high'
+/** "**Medium risk** (5/10). Why." The level leads: it is what people look for. */
+export function renderRisk(risk: { score: number; rationale: string }): string {
+  const score = clampRisk(risk.score)
+  const why = sanitizeInline(risk.rationale, 600)
+  return `**${RISK_LEVEL_LABELS[riskLevel(score)]}** (${score}/10).${why ? ` ${why}` : ''}`
+}
+
+// The line that says a review is still running (first look) sits between these markers, so squash
+// can replace just that line when the review ends without posting.
+export const PROGRESS_START = '<!-- squash:progress -->'
+export const PROGRESS_END = '<!-- /squash:progress -->'
+const PROGRESS_RE = /<!-- squash:progress -->[\s\S]*?<!-- \/squash:progress -->/
+const PROGRESS_GONE_RE = /<!-- squash:progress -->[\s\S]*?<!-- \/squash:progress -->\n*/
+
+function progressBlock(text: string): string {
+  return `${PROGRESS_START}\n\n${text}\n\n${PROGRESS_END}`
+}
+
+/** How the "review in progress" line starts (also how squash tells whose line it is). */
+export const reviewingLead = (sha: string) => `**Review in progress** on \`${shortSha(sha)}\``
+
+/** How a review that posted a first look ended without posting anything else. */
+export type ReviewEnding = 'failed' | 'cancelled' | 'superseded' | 'pr_closed'
+
+export function renderReviewEnded(headSha: string, how: ReviewEnding): string {
+  const sha = `\`${shortSha(headSha)}\``
+  switch (how) {
+    case 'failed':
+      return `**squash could not finish reviewing ${sha}**, so no findings were posted and what is written above comes from the diff alone. Comment \`@squash review\` to try again.`
+    case 'cancelled':
+      return `**The review of ${sha} was cancelled** before it finished, so no findings were posted. Comment \`@squash review\` to run it again.`
+    case 'superseded':
+      return `**squash stopped reviewing ${sha}:** a newer review of this pull request replaced it.`
+    case 'pr_closed':
+      return `**squash stopped reviewing ${sha}:** the pull request was closed.`
+  }
+}
+
+/**
+ * The sticky comment with its "review in progress" line for `headSha` replaced by how that review
+ * ended, or taken out (`how` null: something else in the comment already says it). Null when the
+ * comment carries no such line (nothing to change): another review has rewritten it, or no first
+ * look was posted.
+ */
+export function withReviewEnded(body: string, headSha: string, how: ReviewEnding | null): string | null {
+  const block = PROGRESS_RE.exec(body)?.[0]
+  if (!block?.includes(reviewingLead(headSha))) return null
+  if (how === null) return body.replace(PROGRESS_GONE_RE, '')
+  return body.replace(PROGRESS_RE, () => progressBlock(renderReviewEnded(headSha, how)))
 }
 
 /** The sticky comment body, or null when there is nothing to show (both sections off, no notice). */
@@ -303,17 +353,22 @@ export function renderSummaryComment(a: SummaryArgs): string | null {
   if (a.notice) sections.push(noticeBlock(a.notice))
   if (a.ctx?.behind) sections.push(renderBehindNotice(a.ctx.headSha, a.ctx.behind))
   if (a.ctx?.coverage?.unreviewed.length) sections.push(renderPartialNotice(a.ctx.coverage))
+  // Risk first: the level is what tells a reader how carefully to look.
+  if (a.show.risk && a.risk) sections.push(renderRisk(a.risk))
   if (a.show.summary && a.summary?.trim()) sections.push(sanitizeMarkdown(a.summary.trim()))
-  if (a.show.risk && a.risk) {
-    const score = Math.min(10, Math.max(1, Math.round(a.risk.score)))
-    sections.push(`**Risk: ${score}/10 (${riskLabel(score)}).** ${sanitizeInline(a.risk.rationale, 600)}`)
-  }
   if (!sections.length) return null
   const status = a.openSeverities.length
     ? `**Open issues:** ${a.openSeverities.length} (${severityBreakdown(a.openSeverities)})`
     : '**Open issues:** none'
   const resolved = a.resolvedCount ? ` · **Resolved:** ${a.resolvedCount}` : ''
+  const state: string[] = []
+  if (a.reviewing) {
+    state.push(progressBlock(`${reviewingLead(a.reviewing.headSha)}: squash posts its findings when it's done.`))
+    // Counts from earlier reviews only: "none" before this commit has been reviewed would mislead.
+    if (a.openSeverities.length || a.resolvedCount) state.push(status + resolved)
+  } else state.push(status + resolved)
   const footer: string[] = []
+  if (a.reviewing?.detailsUrl) footer.push(`[details](${a.reviewing.detailsUrl})`)
   if (a.ctx) {
     const parts = a.ctx.coverage ? ` in ${a.ctx.coverage.parts} parts` : ''
     footer.push(
@@ -330,7 +385,7 @@ export function renderSummaryComment(a: SummaryArgs): string | null {
     '',
     sections.join('\n\n'),
     '',
-    status + resolved,
+    state.join('\n\n'),
     '',
     `<sub>${footer.join(' · ')}</sub>`,
   ].join('\n')
@@ -489,7 +544,47 @@ export function renderCheckCompleted(args: {
   return { conclusion: open || partial ? 'neutral' : 'success', output: { title, summary: lines.join('\n') } }
 }
 
+/** The first look as the check run and the sticky comment show it: each half only if its setting is on. */
+export interface ShownFirstLook {
+  summary: string | null
+  risk: { score: number; rationale: string } | null
+}
+
+/**
+ * A check run's output with the first look in it: the risk and summary lead the summary text, and
+ * (`inTitle`) the risk level leads the title, which is what GitHub shows beside the check's name.
+ */
+export function withFirstLook(
+  check: CheckOutput,
+  look: ShownFirstLook | null | undefined,
+  inTitle = true,
+): CheckOutput {
+  if (!look || (!look.risk && !look.summary?.trim())) return check
+  const lead: string[] = []
+  if (look.risk) lead.push(renderRisk(look.risk))
+  if (look.summary?.trim()) lead.push(sanitizeMarkdown(look.summary.trim()))
+  const score = look.risk ? clampRisk(look.risk.score) : 0
+  return {
+    title:
+      look.risk && inTitle
+        ? `${RISK_LEVEL_LABELS[riskLevel(score)]} (${score}/10) · ${check.title[0]?.toLowerCase()}${check.title.slice(1)}`
+        : check.title,
+    summary: [...lead, check.summary].join('\n\n'),
+  }
+}
+
 export function renderCheckInProgress(
+  attempt: number,
+  maxAttempts: number,
+  lastError?: string | null,
+  progress?: { done: number; total: number; failed: number; concurrency: number } | null,
+  /** Once the first look is known, the check says the risk while the review runs. */
+  firstLook?: ShownFirstLook | null,
+): CheckOutput {
+  return withFirstLook(checkInProgress(attempt, maxAttempts, lastError, progress), firstLook)
+}
+
+function checkInProgress(
   attempt: number,
   maxAttempts: number,
   lastError?: string | null,

@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, ne } from 'drizzle-orm'
 import type { Severity, SkipReason } from '@/lib/enums'
 import { getDb } from '../db/client'
 import {
@@ -20,6 +20,7 @@ import { checkCeiling } from './ceiling'
 import { deps } from './deps'
 import { computeReviewDiff, type ExclusionReason, filePath } from './diff'
 import { classifyFailure } from './errors'
+import { type FirstLook, runFirstLook } from './first-look'
 import type { RepoRef, ReviewGitHub } from './github'
 import { type HeldReason, holdsBackLargePr, isAutomaticTrigger, largePrsOnRequest } from './large'
 import { mockCombinedSummary, mockReviewOutput } from './mock'
@@ -42,6 +43,7 @@ import {
   overCeilingTitle,
   type ReviewContext,
   type ReviewCoverage,
+  type ReviewEnding,
   renderCheckCompleted,
   renderCheckInProgress,
   renderLargePrNotice,
@@ -52,7 +54,10 @@ import {
   renderSummaryComment,
   renderTooLargeNotice,
   runningNoticeLead,
+  type ShownFirstLook,
   SUMMARY_MARKER,
+  withFirstLook,
+  withReviewEnded,
   withSummaryNotice,
 } from './render'
 import { syncReactions } from './resolution'
@@ -152,6 +157,23 @@ function resolvedCount(pullRequestId: string): number {
     .all().length
 }
 
+/**
+ * The first look an earlier attempt of this review already took (architecture §9.3b). Before a
+ * review completes, only the first look writes a summary and risk on its row, with what it cost.
+ */
+function storedFirstLook(review: Review): FirstLook | null {
+  if (review.summary === null || review.riskScore === null) return null
+  return {
+    summary: review.summary,
+    risk: { score: review.riskScore, rationale: review.riskRationale ?? '' },
+    usage: {
+      inputTokens: review.inputTokens ?? 0,
+      outputTokens: review.outputTokens ?? 0,
+      ...(review.costUsd !== null ? { costUsd: review.costUsd } : {}),
+    },
+  }
+}
+
 async function completeCheck(
   gh: ReviewGitHub | null,
   ref: RepoRef,
@@ -213,6 +235,7 @@ export async function concludeAbandonedCheckRuns(reviewIds: string[]): Promise<v
         ABORT_COPY[kind].title,
         ABORT_COPY[kind].summary,
       )
+      await settleStickyComment(gh, { owner: ctx.owner, repo: ctx.name }, r, kind, false)
     } catch (error) {
       console.warn('[squash] could not conclude abandoned check run:', error instanceof Error ? error.message : error)
     }
@@ -295,6 +318,12 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
     .run()
   review = loadReview(reviewId) as Review
   const detailsUrl = reviewDetailsUrl(ctx.teamId, reviewId)
+  const show = { summary: settings.prSummary, risk: settings.riskScore }
+  // The first look (architecture §9.3b), once there is one: kept from an earlier attempt of this
+  // review, or taken below as soon as the diff is known.
+  let look: FirstLook | null = storedFirstLook(review)
+  const shownLook = (): ShownFirstLook | null =>
+    look ? { summary: show.summary ? look.summary : null, risk: show.risk ? look.risk : null } : null
 
   let stage: Stage = 'github'
   let gh: ReviewGitHub | null = null
@@ -309,7 +338,7 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
     if (checkRunId) {
       await gh.updateCheckRun(ref, checkRunId, {
         status: 'in_progress',
-        output: renderCheckInProgress(attempt, maxAttempts, review.error),
+        output: renderCheckInProgress(attempt, maxAttempts, review.error, null, shownLook()),
       })
     } else {
       checkRunId = (
@@ -317,7 +346,7 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
           headSha: review.headSha,
           detailsUrl,
           externalId: reviewId,
-          output: renderCheckInProgress(1, maxAttempts),
+          output: renderCheckInProgress(1, maxAttempts, null, null, shownLook()),
         })
       ).id
       getDb().update(reviews).set({ checkRunId }).where(eq(reviews.id, reviewId)).run()
@@ -391,6 +420,68 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
       )
       return
     }
+    // First look: a summary and risk for the whole PR from one short call without file tools,
+    // posted before the review proper (which takes minutes) and before a large PR is held back.
+    // It never fails the review: without it, the review's own summary and risk arrive as before.
+    if (!look && (show.summary || show.risk)) {
+      const earlier = getDb()
+        .select({
+          headSha: reviews.headSha,
+          summary: reviews.summary,
+          riskScore: reviews.riskScore,
+          riskRationale: reviews.riskRationale,
+        })
+        .from(reviews)
+        .where(and(eq(reviews.pullRequestId, pr.id), ne(reviews.id, reviewId), isNotNull(reviews.riskScore)))
+        .orderBy(desc(reviews.createdAt))
+        .limit(1)
+        .get()
+      try {
+        look = await runFirstLook(await deps().engine(model.providerId), {
+          model: model.model,
+          signal,
+          input: {
+            repoFullName: ctx.repo.fullName,
+            pr: {
+              number: pr.number,
+              title: pr.title,
+              body: pr.body ?? null,
+              authorLogin: pr.authorLogin,
+              baseRef: pr.baseRef,
+              headRef: pr.headRef,
+            },
+            headSha: review.headSha,
+            files: diff.prFiles,
+            excluded: diff.excluded,
+            previous: earlier ? { ...earlier, riskScore: earlier.riskScore as number } : null,
+          },
+        })
+      } catch (error) {
+        throwIfAborted()
+        console.warn(
+          `[squash] review ${reviewId}: the first look did not work; the review goes on without it:`,
+          error instanceof Error ? error.message : error,
+        )
+      }
+      throwIfAborted()
+      if (look) {
+        const cost = sumUsage([look.usage])
+        getDb()
+          .update(reviews)
+          .set({
+            summary: look.summary,
+            riskScore: look.risk.score,
+            riskRationale: look.risk.rationale,
+            inputTokens: cost.inputTokens,
+            outputTokens: cost.outputTokens,
+            costUsd: cost.costUsd,
+          })
+          .where(and(eq(reviews.id, reviewId), eq(reviews.status, 'running')))
+          .run()
+        getDb().update(pullRequests).set({ riskScore: look.risk.score }).where(eq(pullRequests.id, pr.id)).run()
+      }
+    }
+
     if (hold) {
       stage = 'github'
       const size = {
@@ -413,7 +504,9 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
         reason: 'large_pr',
         note: `${size.changedLines.toLocaleString('en-US')} changed lines in ${size.files.toLocaleString('en-US')} files: ${size.parts} parts.`,
         notice,
-        check: { title: largePrTitle(size), summary: notice },
+        check: withFirstLook({ title: largePrTitle(size), summary: notice }, shownLook(), false),
+        look,
+        show,
       })
       if (outcome !== 'explicit') return
       review = loadReview(reviewId) as Review
@@ -421,6 +514,44 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
     const parts = diff.mode === 'full' ? prParts : planParts(diff.files)
     // From here a push no longer stops this review: it finishes on its own commit (architecture §9.3a).
     if (parts.length > 1) markRunningReviewLarge(reviewId, parts.length)
+
+    // The first look goes where people look, before the slow part starts: the sticky comment (which
+    // says the review is still running) and the check run. Best effort; the review goes on. A retry
+    // posts it again, which heals a comment the first attempt could not write.
+    if (look) {
+      stage = 'github'
+      const body = renderSummaryComment({
+        show,
+        summary: look.summary,
+        risk: look.risk,
+        openSeverities: openSeverities(pr.id),
+        resolvedCount: resolvedCount(pr.id),
+        ctx: null,
+        reviewing: { headSha: review.headSha, detailsUrl },
+      })
+      try {
+        if (body) {
+          const commentId = await upsertSummaryComment(gh, ref, {
+            issueNumber: pr.number,
+            commentId: loadPr(pr.id)?.summaryCommentId ?? null,
+            body,
+          })
+          getDb().update(pullRequests).set({ summaryCommentId: commentId }).where(eq(pullRequests.id, pr.id)).run()
+        }
+        // (a review in parts reports its progress, with the first look, as soon as it starts)
+        if (checkRunId && parts.length <= 1)
+          await gh.updateCheckRun(ref, checkRunId, {
+            status: 'in_progress',
+            output: renderCheckInProgress(attempt, maxAttempts, review.error, null, shownLook()),
+          })
+      } catch (error) {
+        console.warn(
+          `[squash] review ${reviewId}: could not post the first look:`,
+          error instanceof Error ? error.message : error,
+        )
+      }
+      throwIfAborted()
+    }
 
     stage = 'github'
     await syncReactions(gh, ref, pr.id)
@@ -497,6 +628,7 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
         openFindings: openForPrompt(open),
         previous,
         allChangedPaths: diff.changedPaths,
+        firstLook: look ? { summary: look.summary, risk: look.risk } : null,
       })
 
       stage = 'inference'
@@ -520,7 +652,7 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
       throwIfAborted()
       const parsed = reviewOutputSchema.parse(result.output)
       output = parsed
-      usage = sumUsage([result.usage])
+      usage = sumUsage([...(look ? [look.usage] : []), result.usage])
       processed = processReviewOutput({
         output: parsed,
         index: diff.index,
@@ -547,12 +679,13 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
         const now = Date.now()
         if (!force && now - lastProgressAt < PROGRESS_EVERY_MS) return
         lastProgressAt = now
-        const output = renderCheckInProgress(attempt, maxAttempts, reviewRow.error, {
-          done,
-          total: parts.length,
-          failed: failedSoFar,
-          concurrency,
-        })
+        const output = renderCheckInProgress(
+          attempt,
+          maxAttempts,
+          reviewRow.error,
+          { done, total: parts.length, failed: failedSoFar, concurrency },
+          shownLook(),
+        )
         progress = progress
           .then(() => reviewGh.updateCheckRun(ref, runCheckRunId, { status: 'in_progress', output }))
           .catch(() => undefined)
@@ -677,7 +810,7 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
       })
 
       // One summary and risk for the whole PR, not the last part's.
-      const usages = done.map((r) => r.usage)
+      const usages = [...(look ? [look.usage] : []), ...done.map((r) => r.usage)]
       const partSummaries = parts.map((part) => {
         const r = done.find((x) => x.part.index === part.index)
         return {
@@ -700,6 +833,7 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
             previous,
             parts: partSummaries.map((p) => ({ ...p, files: p.files.length })),
             findings: processed.findings.map((f) => ({ severity: f.severity, path: f.path, title: f.title })),
+            firstLook: look ? { summary: look.summary, risk: look.risk } : null,
           }),
           schema: combinedSummarySchema,
           maxSteps: COMBINE_LIMITS.maxSteps,
@@ -878,6 +1012,7 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
       outerSignal: opts.signal,
       attempt,
       maxAttempts,
+      look: shownLook(),
     })
   } finally {
     opts.signal?.removeEventListener('abort', onOuterAbort)
@@ -903,6 +1038,9 @@ async function holdBack(a: {
   note: string
   notice: string
   check: CheckOutput
+  /** The first look, when one was taken: the comment then leads with it, under the notice. */
+  look?: FirstLook | null
+  show?: { summary: boolean; risk: boolean }
 }): Promise<'held' | 'explicit' | 'gone'> {
   const held = recordHeldBack({ reviewId: a.review.id, reason: a.reason, note: a.note })
   if (held.outcome !== 'held') return held.outcome
@@ -936,14 +1074,27 @@ async function holdBack(a: {
       )
 
     const current = await gh.findBotIssueComment(a.ref, { issueNumber: a.pr.number, marker: SUMMARY_MARKER })
-    const body = withSummaryNotice(current?.body ?? null, a.notice, {
-      show: { summary: false, risk: false },
-      summary: null,
-      risk: null,
-      openSeverities: openSeverities(a.pr.id),
-      resolvedCount: resolvedCount(a.pr.id),
-      ctx: null,
-    })
+    const counts = { openSeverities: openSeverities(a.pr.id), resolvedCount: resolvedCount(a.pr.id), ctx: null }
+    // With a first look of this commit the comment is written afresh around it; without one, an
+    // earlier summary stays under the notice.
+    const fresh =
+      a.look && a.show
+        ? renderSummaryComment({
+            show: a.show,
+            summary: a.look.summary,
+            risk: a.look.risk,
+            notice: a.notice,
+            ...counts,
+          })
+        : null
+    const body =
+      fresh ??
+      withSummaryNotice(current?.body ?? null, a.notice, {
+        show: { summary: false, risk: false },
+        summary: null,
+        risk: null,
+        ...counts,
+      })
     // The same notice as last push: leave the comment alone (no edit, no notification).
     if (current && current.body === body) return 'held'
     const commentId = await upsertSummaryComment(gh, a.ref, {
@@ -962,28 +1113,42 @@ async function holdBack(a: {
 }
 
 /**
- * A review in parts ended without posting. If the sticky comment says squash is still reviewing its
- * commit (a push was held back meanwhile), say what happened instead. Best effort.
+ * A review ended without posting. The sticky comment must not go on saying it is running:
+ * - the first look's "review in progress" line (architecture §9.3b) is replaced by how it ended;
+ * - a "still reviewing" notice that a held-back push left for a review in parts is replaced by the
+ *   same news (only when it was cancelled or failed on an open PR: a superseding request rewrites
+ *   the comment itself), and then the progress line just goes, since the notice says it.
+ * Best effort.
  */
-async function withdrawRunningNotice(
+async function settleStickyComment(
   gh: ReviewGitHub | null,
   ref: RepoRef,
-  review: Review,
-  how: 'cancelled' | 'failed',
+  review: Pick<Review, 'id' | 'pullRequestId' | 'headSha'>,
+  how: ReviewEnding,
+  wasLarge: boolean,
 ): Promise<void> {
   const pr = loadPr(review.pullRequestId)
-  if (!gh || !pr || pr.state !== 'open') return
+  if (!gh || !pr) return
+  // Only a review that took a first look, or a review in parts, can have left anything there.
+  const looked = loadReview(review.id)?.riskScore != null
+  const mayHaveNotice = wasLarge && (how === 'cancelled' || how === 'failed') && pr.state === 'open'
+  if (!looked && !mayHaveNotice) return
   try {
     const current = await gh.findBotIssueComment(ref, { issueNumber: pr.number, marker: SUMMARY_MARKER })
-    if (!current?.body.includes(runningNoticeLead(review.headSha))) return
-    const body = withSummaryNotice(current.body, renderLargeReviewStoppedNotice(review.headSha, how), {
-      show: { summary: false, risk: false },
-      summary: null,
-      risk: null,
-      openSeverities: [],
-      resolvedCount: 0,
-      ctx: null,
-    })
+    if (!current) return
+    let body = current.body
+    const notice = mayHaveNotice && body.includes(runningNoticeLead(review.headSha))
+    if (notice)
+      body = withSummaryNotice(body, renderLargeReviewStoppedNotice(review.headSha, how as 'cancelled' | 'failed'), {
+        show: { summary: false, risk: false },
+        summary: null,
+        risk: null,
+        openSeverities: [],
+        resolvedCount: 0,
+        ctx: null,
+      })
+    body = withReviewEnded(body, review.headSha, notice ? null : how) ?? body
+    if (body === current.body) return
     await upsertSummaryComment(gh, ref, { issueNumber: pr.number, commentId: current.id, body })
   } catch (error) {
     console.warn('[squash] could not update the summary comment:', error instanceof Error ? error.message : error)
@@ -1080,6 +1245,8 @@ async function handleFailure(a: {
   outerSignal?: AbortSignal
   attempt: number
   maxAttempts: number
+  /** The first look, as shown, so the check run keeps saying the risk while a retry waits. */
+  look?: ShownFirstLook | null
 }): Promise<void> {
   // A review in parts that ends without posting: a "still reviewing" notice it left on the sticky
   // comment (via a held-back push) must not outlive it.
@@ -1097,8 +1264,7 @@ async function handleFailure(a: {
     finishRow(a.review, { ...abortPatch(abort.kind), error: null })
     const copy = ABORT_COPY[abort.kind]
     await completeCheck(a.gh, a.ref, a.checkRunId, 'cancelled', copy.title, copy.summary)
-    // superseded: a newer explicit request is coming and rewrites the comment; closed: nothing to add
-    if (wasLarge && abort.kind === 'cancelled') await withdrawRunningNotice(a.gh, a.ref, a.review, 'cancelled')
+    await settleStickyComment(a.gh, a.ref, a.review, abort.kind, wasLarge)
     return
   }
   // Worker shutdown: let the queue put the job back; the row stays `running` and resumes.
@@ -1112,7 +1278,7 @@ async function handleFailure(a: {
       await a.gh
         .updateCheckRun(a.ref, a.checkRunId, {
           status: 'in_progress',
-          output: renderCheckInProgress(a.attempt + 1, a.maxAttempts, failure.message),
+          output: renderCheckInProgress(a.attempt + 1, a.maxAttempts, failure.message, null, a.look),
         })
         .catch(() => undefined)
     }
@@ -1121,7 +1287,7 @@ async function handleFailure(a: {
     throw withRetryAfter(a.error)
   }
   finishRow(a.review, { status: 'failed', error: failure.message })
-  if (wasLarge) await withdrawRunningNotice(a.gh, a.ref, a.review, 'failed')
+  await settleStickyComment(a.gh, a.ref, a.review, 'failed', wasLarge)
   await completeCheck(
     a.gh,
     a.ref,

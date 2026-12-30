@@ -12,10 +12,12 @@ What the model provider receives for a review:
 - the diff, minus lockfiles, generated, vendored and binary files, which are listed by name only,
 - the rules that apply: rules from the squash UI and the repository's rule files,
 - the titles and explanations of squash's earlier, still-open findings on the PR,
-- in incremental reviews, the previous summary and risk score,
+- the summary and risk squash's first look already posted (or, in incremental reviews without one, the previous summary and risk score),
 - **any file in the checkout the reviewer decides to read.** That's the point of the checkout. It will typically read callers, types and configuration near the change. (A model without tool calling reads nothing beyond the diff.)
 
 Files that look like credentials are refused by squash's file tools even if the reviewer asks: `.env` files (except `.env.example` and similar), keys and certificates (`*.pem`, `*.key`, `*.p12`…), SSH keys, `.npmrc`, `.netrc`, `.git-credentials`, `credentials.json`, `auth.json`, Terraform state, and everything under `.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.docker/` and `.kube/`. That's a guard rail, not a guarantee: a secret committed into ordinary source code is ordinary source code. If secrets live in your repository, the model provider is not your biggest problem.
+
+Before the review, the [first look](how-it-works.md#the-first-look) sends the PR title and description, the list of changed files and the diff (cut at about 80,000 characters), with no access to the checkout.
 
 With learned rules on, closing a PR also sends that PR's feedback: the relevant findings, and excerpts of human review comments.
 
@@ -69,7 +71,7 @@ To review more PRs at once, raise `SQUASH_REVIEW_CONCURRENCY` (default 2). The l
 
 ## How does squash handle a huge pull request?
 
-When someone asks, it reviews it in parts. A PR squash would review in more than one part is **not reviewed automatically**: opening it, pushing to it or marking it ready gets a note on the PR (in the summary comment and the `squash` check) with its size and what to type, and nothing is sent to the model. Comment `@squash review` (or use **Review now** in squash) when it's ready. Asking again after more commits reviews only what changed since the last review, when incremental reviews are on. Once a review in parts is running, a push doesn't restart it: it finishes on the commit it started with and says so. Operators who want large PRs reviewed automatically set `SQUASH_REVIEW_LARGE_PRS=auto`.
+When someone asks, it reviews it in parts. A PR squash would review in more than one part is **not reviewed automatically**: opening it, pushing to it or marking it ready gets a note on the PR (in the summary comment and the `squash` check) with its size and what to type, and only the [first look](how-it-works.md#the-first-look) is sent to the model (one short call on the diff, for the risk and summary). Comment `@squash review` (or use **Review now** in squash) when it's ready. Asking again after more commits reviews only what changed since the last review, when incremental reviews are on. Once a review in parts is running, a push doesn't restart it: it finishes on the commit it started with and says so. Operators who want large PRs reviewed automatically set `SQUASH_REVIEW_LARGE_PRS=auto`.
 
 How it reviews one: A diff bigger than one pass (2,500 changed lines, about 40,000 tokens of diff) is split by directory into parts; each part is reviewed by its own run of the reviewer, which sees a map of the whole PR and can read the whole checkout, and the results are combined into one review, one summary comment and one check run. Findings are deduplicated across parts and capped at 20 for the whole review. If a part can't be reviewed, the summary comment lists the files that weren't; if most of the PR couldn't be, the review fails and retries instead of posting half a review. Details in [large pull requests](how-it-works.md#large-pull-requests).
 

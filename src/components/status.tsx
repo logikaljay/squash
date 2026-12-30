@@ -26,6 +26,7 @@ import {
   type ReviewStatus as TReviewStatus,
   type Severity as TSeverity,
 } from '@/lib/enums'
+import { RISK_LEVEL_LABELS, riskLevel } from '@/lib/risk'
 import { ROLE_LABELS, type Role } from '@/lib/roles'
 import { cn } from '@/lib/utils'
 
@@ -177,7 +178,10 @@ export function RiskScore({ score, className }: { score: number | null | undefin
   const s = Math.max(1, Math.min(10, Math.round(score)))
   const sev = riskSeverity(s)
   return (
-    <span className={cn('inline-flex items-center gap-2', className)} title={`Risk ${s} of 10`}>
+    <span
+      className={cn('inline-flex items-center gap-2', className)}
+      title={`${RISK_LEVEL_LABELS[riskLevel(s)]}: ${s} of 10`}
+    >
       <span aria-hidden className="flex h-1.5 w-12 overflow-hidden rounded-full bg-foreground/10">
         <span className={cn('h-full rounded-full', SEVERITY_COLOR[sev])} style={{ width: `${s * 10}%` }} />
       </span>

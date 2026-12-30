@@ -190,8 +190,9 @@ part (§9.3a) is not reviewed by automatic triggers (`opened`, `reopened`, `read
 in every mode, however small the push; `@squash review` / "Review now" always reviews it (up to
 `SQUASH_REVIEW_MAX_LINES_MANUAL`), incrementally when `incremental` is on and it was reviewed before. The
 webhook handler cannot know the size (it needs the diff, and handlers do DB + enqueue only), so the trigger
-matrix still queues the review and the `review.run` job decides after the fetch and diff, before any model call
-(§9.3a); the PR follows the rule again at every trigger as it grows or shrinks.
+matrix still queues the review and the `review.run` job decides after the fetch and diff, before any review call
+(§9.3a; the first look, §9.3b, is the one model call a held-back PR gets); the PR follows the rule again at every
+trigger as it grows or shrinks.
 Automatic reviews on **public** repos only run for PR authors with association
 `OWNER`, `MEMBER` or `COLLABORATOR` (it is your inference bill); anyone else needs a maintainer
 to comment `@squash review`. Commands are only honoured from `OWNER` / `MEMBER` / `COLLABORATOR`.
@@ -742,12 +743,17 @@ per engine (`anthropic.ts`, `openai.ts`, `mock.ts`, `cli/claude-code.ts`, `cli/c
      `skipped` "Not reviewed automatically: large PR (n lines, k parts)", sticky notice
      `renderLargePrNotice` (size, "only when asked", `@squash review`, and the increment's size when asking
      would be incremental). The ceiling is then checked against the explicit-request limit, so a PR asking
-     could not help gets the over-the-limit note instead; `no_changes` still wins. No model call either way.
-     The notice is spliced into the existing sticky comment between `<!-- squash:notice -->` markers
-     (`withSummaryNotice`: an earlier summary, risk, counts and footer stay; an earlier notice is replaced; an
-     unchanged body is not re-sent), so pushes edit one comment and notify nobody. `recordHeldBack` keeps one
+     could not help gets the over-the-limit note instead; `no_changes` still wins. No review call either way:
+     a `large_pr` hold comes after the first look (3b), whose risk and summary go under the notice in a freshly
+     rendered sticky comment and lead the check run's summary (its title stays); `large_review_running` and
+     the over-the-limit skips make no model call at all. Without a first look (both settings off, or the call
+     failed) the notice is spliced into the existing sticky comment between `<!-- squash:notice -->` markers
+     (`withSummaryNotice`: an earlier summary, risk, counts and footer stay; an earlier notice is replaced).
+     An unchanged body is not re-sent, so pushes edit one comment and notify nobody. `recordHeldBack` keeps one
      row per PR: a held review whose previous row is held is folded into it (that row takes the new commit,
-     check run id and time; the check run's `details_url` is re-pointed at it) and deleted.
+     check run id and time; the check run's `details_url` is re-pointed at it) and deleted. The row keeps the
+     first look's summary, risk, provider and model (all null when there was none), and a folded row adds up
+     the tokens of every first look of the held-back pushes.
    - *Ceiling* (cost, not capability): changed lines of the model-facing diff (reviewable files only)
      over `SQUASH_REVIEW_MAX_LINES` (40,000) — `SQUASH_REVIEW_MAX_LINES_MANUAL` (100,000, never below the
      former) for `trigger = 'manual'` — skip as `diff_too_large`: sticky notice (`renderOverCeilingNotice`:
@@ -805,6 +811,41 @@ per engine (`anthropic.ts`, `openai.ts`, `mock.ts`, `cli/claude-code.ts`, `cli/c
      stays on the reviewed commit. `lastReviewedSha` is advanced to the reviewed commit (unless partial), so the
      next request is incremental from it (or full, if it left the PR). A single pass whose head moved is still
      discarded (`superseded`).
+3b. **First look** (`review/first-look.ts`, wired in `run.ts`): the PR's risk and summary, on the PR before the
+   review proper. When `prSummary` or `riskScore` is on, right after the diff checks (over the ceiling, over
+   16 MB and `no_changes` return first, with no model call) and before a large PR is held back, one call
+   without file tools (`FIRST_LOOK_SYSTEM`, `firstLookSchema` = `{ summary, risk: { score, rationale } }`,
+   `FIRST_LOOK_LIMITS` 3 steps / 2 min, the review's provider and model) is given the PR title/description,
+   every reviewable file of the **whole PR** (`diff.prFiles`, whatever the review's mode) with its +/−, the
+   excluded files, the diff, and the latest earlier summary/risk of the PR (any review row with a risk) to
+   update. The diff is capped at `FIRST_LOOK_BUDGET.diffChars` (80,000): `renderFirstLookDiff` gives every
+   file the same cap, the largest that fits (small files stay whole), cuts at line boundaries with a note,
+   leaves out files there is no room for (under 800 chars) and tells the model; the file list is always
+   complete (named up to 400). Everything from the PR is fenced. `mockOutput` is `mockFirstLook`.
+   - *Never fails the review*: any error but an abort is logged and the review goes on without it (its own
+     summary and risk arrive at the end, as before). It runs **before** the review, not beside it: Codex
+     serialises runs per provider, and the reviewer is given the result.
+   - *Recorded at once*: `reviews.summary`/`riskScore`/`riskRationale` and the call's tokens/cost, and
+     `pull_requests.riskScore`, are written while the row is `running`, so squash's pages show them during the
+     review. A non-`completed` row with a summary therefore holds a first look (the review page says so). Before
+     completion only the first look writes those columns, which is how a retry or a resumed job recognises it
+     (`storedFirstLook`): the call is not repeated, and its tokens are added to the review's at the end.
+   - *Posted at once* (best effort; skipped when the review is held back): the sticky comment is rendered with
+     `SummaryArgs.reviewing`: risk, summary, then "**Review in progress** on `abc1234`…" between
+     `<!-- squash:progress -->` markers, the counts of earlier findings only if there are any, and a footer with
+     the details link; and the check run's in-progress output leads with it (`withFirstLook`: title
+     "Medium risk (5/10) · reviewing…", also on retries and parts progress). Each half follows its own setting.
+   - *Refined, not reworded*: the single-pass prompt and the combine prompt get a fenced "Summary and risk
+     already posted" section (`PromptInput.firstLook`, `CombineInput.firstLook`) in place of the previous
+     review's summary; parts do not (they describe themselves). The review's summary and risk replace the
+     first look on the row and in the comment when it publishes.
+   - *Truthful endings* (`settleStickyComment`, called from the failure/abort path and from
+     `concludeAbandonedCheckRuns`): a review that took a first look and ended without publishing (failed for
+     good, cancelled, superseded, PR closed, also while queued for a retry) has its progress line replaced by
+     how it ended (`withReviewEnded`; only if the line is still this commit's). A retry leaves it alone. The
+     same edit replaces a large review's "still reviewing" notice (3a), and then drops the progress line.
+   - Risk in words is `src/lib/risk.ts` (`riskLevel`: 1–3 low, 4–6 medium, 7–10 high), used by `render.ts`
+     (`renderRisk`: "**Medium risk** (5/10). Why.") and the UI.
 4. **Rules** (`rules/index.ts`): active DB rules whose scope and `pathGlobs` match, plus rule files from
    the repo: `.squash/rules.md` at the root and in any ancestor directory of a changed file. Existing
    `.cursor/BUGBOT.md` files are honoured the same way so migrating from Bugbot is free. Rule files are
@@ -828,7 +869,8 @@ per engine (`anthropic.ts`, `openai.ts`, `mock.ts`, `cli/claude-code.ts`, `cli/c
    restating the diff; zero findings is the expected answer for good changes. It gets the PR
    title/description, the numbered diff, the files not shown, the applicable rules with citable ids
    (`ruleId` = DB rule id, or `file:<path>` for rule files), the open findings (with ids, to report as
-   resolved or leave alone) and, in incremental mode, the previous summary/risk to update. Everything
+   resolved or leave alone), the first look to refine (3b) and, in incremental mode without one, the previous
+   summary/risk to update. Everything
    from the PR — description, diff, repo rule files — sits in `<untrusted-…-<nonce>>` blocks the content
    cannot close. The system prompt's "Investigate before you report" section is only given to runs
    that really have the file tools; a tool-less run (OpenAI-compatible endpoint without tool calling)
@@ -852,11 +894,12 @@ per engine (`anthropic.ts`, `openai.ts`, `mock.ts`, `cli/claude-code.ts`, `cli/c
    review is re-posted with everything in the body. Model text is sanitised (no HTML comments, no
    @-mentions, no raw HTML). Comment and thread ids are stored on the findings. A single sticky
    comment (`<!-- squash:summary -->`, id in `pull_requests.summaryCommentId`, found by marker if the
-   id is lost, recreated if deleted) shows the summary if `prSummary`, the risk if `riskScore`, plus
-   the open/resolved counts — or nothing if both are off; a too-large / over-the-limit notice and a
-   partial review's "Partly reviewed" list show regardless. The
+   id is lost, recreated if deleted) shows the risk if `riskScore` (level first), then the summary if
+   `prSummary`, plus the open/resolved counts — or nothing if both are off; a too-large / over-the-limit
+   notice and a partial review's "Partly reviewed" list show regardless. It is first written by the first
+   look (3b) and rewritten here. The
    `squash` check run is created `in_progress` when the job starts (reused across retries, with a
-   retry note; parts progress for 3a) and completes `success` (nothing open, complete review), `neutral`
+   retry note; parts progress for 3a; the first look's risk in the title once known) and completes `success` (nothing open, complete review), `neutral`
    (open findings, a partial review, or "Review failed" — squash never blocks a merge on its own
    failure), `skipped` (over the ceiling or over 16 MB, or held back as a large PR), or `cancelled`
    (superseded / cancelled / PR closed). A single-pass result whose head has moved, or whose PR closed, is

@@ -5,6 +5,7 @@ import type { RepoContext } from '../../github/context'
 import type { AgentRequest, InferenceEngine } from '../../inference/index'
 import type { AppliedRule } from '../../rules/index'
 import { type ReviewDeps, setReviewDeps } from '../deps'
+import { FIRST_LOOK_SYSTEM } from '../first-look'
 import { FakeGitHub } from './fake-github'
 
 // Wires the review pipeline to fakes: a recording GitHub, a `mock`-style engine that returns the
@@ -30,12 +31,17 @@ export function dbRepoContext(where: { id?: string; githubId?: number }): RepoCo
 
 export interface Harness {
   gh: FakeGitHub
+  /** Every model call of the review proper (parts, combining), in order. */
   requests: AgentRequest<unknown>[]
+  /** First-look calls (review/first-look.ts), kept apart so `requests` stays the review's own. */
+  firstLooks: AgentRequest<unknown>[]
   rules: AppliedRule[]
   remembered: Array<{ repoId: string; text: string; authorLogin: string; sourceUrl: string }>
   learned: string[]
-  /** Replace to make the engine fail or answer differently. */
+  /** Replace to make the engine fail or answer differently (review calls only). */
   engineRun: ((req: AgentRequest<unknown>) => Promise<unknown>) | null
+  /** The same for first-look calls. */
+  firstLookRun: ((req: AgentRequest<unknown>) => Promise<unknown>) | null
   remoteUrl: string
   restore(): void
 }
@@ -48,10 +54,12 @@ export function installHarness(overrides: Partial<ReviewDeps> = {}, real: Array<
   const h: Harness = {
     gh: new FakeGitHub(),
     requests: [],
+    firstLooks: [],
     rules: [],
     remembered: [],
     learned: [],
     engineRun: null,
+    firstLookRun: null,
     remoteUrl: 'file:///nonexistent',
     restore: () => setReviewDeps(undefined),
   }
@@ -60,8 +68,10 @@ export function installHarness(overrides: Partial<ReviewDeps> = {}, real: Array<
     listModels: async () => [{ id: 'mock-1', name: 'Mock 1' }],
     test: async () => ({ ok: true }),
     async run<T>(req: AgentRequest<T>) {
-      h.requests.push(req as AgentRequest<unknown>)
-      const raw = h.engineRun ? await h.engineRun(req as AgentRequest<unknown>) : await req.mockOutput?.()
+      const firstLook = req.system === FIRST_LOOK_SYSTEM
+      ;(firstLook ? h.firstLooks : h.requests).push(req as AgentRequest<unknown>)
+      const override = firstLook ? h.firstLookRun : h.engineRun
+      const raw = override ? await override(req as AgentRequest<unknown>) : await req.mockOutput?.()
       return {
         output: req.schema.parse(raw),
         usage: { inputTokens: Math.ceil(req.prompt.length / 4), outputTokens: 321 },

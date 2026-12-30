@@ -6,7 +6,7 @@
 // it proposes one rule citing the first piece of evidence.
 
 export interface ModelCall {
-  kind: 'review' | 'combine' | 'learn' | 'other'
+  kind: 'review' | 'first_look' | 'combine' | 'learn' | 'other'
   messages: Array<{ role: string; content?: string | null; tool_calls?: unknown[]; tool_call_id?: string }>
   tools: string[]
 }
@@ -171,9 +171,11 @@ export class FakeModel {
       ? 'learn'
       : /automated code reviewer/i.test(system)
         ? 'review'
-        : /reviewed in parts/i.test(system)
-          ? 'combine'
-          : 'other'
+        : /first look at a pull request/i.test(system)
+          ? 'first_look'
+          : /reviewed in parts/i.test(system)
+            ? 'combine'
+            : 'other'
     this.calls.push({ kind, messages: body.messages, tools })
     if (kind === 'review' && this.gate) await this.gate
 
@@ -183,6 +185,25 @@ export class FakeModel {
       if (!usedTools && tools.includes('read_file') && firstFile)
         return completion({ toolCalls: [{ id: 'call_read', name: 'read_file', arguments: { path: firstFile } }] })
       return completion({ toolCalls: [{ id: 'call_submit', name: 'submit_result', arguments: review(user) }] })
+    }
+    if (kind === 'first_look') {
+      // The summary and risk posted before the review: judged from the diff in the prompt alone.
+      const risky = /eval\(|role = 'admin'/.test(user)
+      const files = [...user.matchAll(/^- \S+ \[\w+\] \(\+\d+ −\d+\)$/gm)].length
+      return completion({
+        toolCalls: [
+          {
+            id: 'call_submit',
+            name: 'submit_result',
+            arguments: {
+              summary: `A first look: this pull request changes ${files} ${files === 1 ? 'file' : 'files'} of the shop service.`,
+              risk: risky
+                ? { score: 8, rationale: 'The diff touches a role check or evaluates input.' }
+                : { score: 2, rationale: 'Nothing sensitive in the diff.' },
+            },
+          },
+        ],
+      })
     }
     if (kind === 'combine') {
       // A large review's parts are combined: one summary and risk for the whole PR.

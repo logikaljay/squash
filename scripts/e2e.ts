@@ -489,8 +489,32 @@ async function main(): Promise<void> {
   eq(sticky1.length, 1, 'one sticky summary comment')
   const stickyBody = sticky1[0]?.body ?? ''
   check(stickyBody.includes('Adds an admin-only delete check'), 'sticky comment has the summary', stickyBody)
-  check(/7\s*\/\s*10|7\/10/.test(stickyBody), 'sticky comment has the risk score', stickyBody)
-  ok('check run, 2 anchored inline comments with markers, sticky summary with risk score')
+  check(stickyBody.includes('**High risk** (7/10).'), 'sticky comment has the risk, level first', stickyBody)
+  check(!stickyBody.includes('Review in progress'), 'the finished review no longer says it is running', stickyBody)
+
+  // the first look: one call without file tools before the review, posted while the review ran
+  const kinds1 = model.calls.map((c) => c.kind)
+  check(
+    kinds1.indexOf('first_look') !== -1 && kinds1.indexOf('first_look') < kinds1.indexOf('review'),
+    'the first look went to the model before the review',
+    kinds1,
+  )
+  const firstLookCall = model.calls.find((c) => c.kind === 'first_look')
+  eq(firstLookCall?.tools, ['submit_result'], 'the first look has no file tools')
+  const firstPosted = sticky1[0]?.versions[0] ?? ''
+  check(
+    firstPosted.includes('**High risk** (8/10).') &&
+      firstPosted.includes('A first look: this pull request changes 2 files') &&
+      firstPosted.includes(`**Review in progress** on \`${head1.slice(0, 7)}\``),
+    'the comment was first posted with the first look, saying the review was still running',
+    firstPosted,
+  )
+  check(
+    run1.history.some((x) => x.status === 'in_progress' && x.title === 'High risk (8/10) · reviewing…'),
+    'the check run said the risk while the review ran',
+    run1.history,
+  )
+  ok('check run, 2 anchored inline comments with markers, sticky summary with risk, first look posted first')
 
   const list1 = await fns.call<{ items: Array<{ id: string; status: string; findingsCount: number }> }>(
     'listReviews',
@@ -728,7 +752,7 @@ async function main(): Promise<void> {
   )
   eq(a.topRepos[0]?.fullName, gh.fullName, 'top repo')
   eq(a.topRepos[0]?.reviewsRun, 3, 'top repo reviews')
-  const reviewModelCalls = model.calls.filter((c) => c.kind === 'review').length
+  const reviewModelCalls = model.calls.filter((c) => c.kind === 'review' || c.kind === 'first_look').length
   eq(a.usage.inputTokens, reviewModelCalls * 1200, 'input tokens = what the model reported for review calls')
   ok(`PRs 1 · reviews 3 · found 2 · resolved 2 · rate 100% · ${a.usage.inputTokens} input tokens`)
 
@@ -818,7 +842,7 @@ async function main(): Promise<void> {
 
   // ── a large PR waits for a request; a push never restarts its review ───────────────────────
   step(
-    'a large PR opened → held back (no model call); @squash review → parts; a push mid-review → it finishes on its commit; a further push → held back',
+    'a large PR opened → held back (only a first look); @squash review → parts; a push mid-review → it finishes on its commit; a further push → held back',
   )
   await fns.call('updateSettings', 'POST', {
     teamSlug,
@@ -844,7 +868,11 @@ async function main(): Promise<void> {
   const heldRun = await until('check run for the held-back large PR', () => completedRun(inv1))
   eq(heldRun.conclusion, 'skipped', 'held back: check run skipped')
   eq(heldRun.output.title, 'Not reviewed automatically: large PR (2,800 lines, 2 parts)', 'held-back check title')
-  eq(model.calls.length, callsBeforeInv, 'nothing was sent to the model')
+  eq(
+    model.calls.slice(callsBeforeInv).map((c) => c.kind),
+    ['first_look'],
+    'only the first look was sent to the model',
+  )
   const heldSticky = await until('the held-back notice on the PR', () =>
     stickyComments(4).length ? stickyComments(4) : undefined,
   )
@@ -856,8 +884,16 @@ async function main(): Promise<void> {
     'the sticky comment says why and what to type',
     heldSticky[0]?.body,
   )
+  check(
+    heldSticky[0]?.body.includes('**High risk** (8/10).') &&
+      heldSticky[0]?.body.includes('A first look: this pull request changes 7 files') &&
+      !heldSticky[0]?.body.includes('Review in progress'),
+    'the held-back PR still gets its risk and summary',
+    heldSticky[0]?.body,
+  )
+  check(heldRun.output.summary.startsWith('**High risk** (8/10).'), 'and so does its check run', heldRun.output)
   eq([...gh.reviews.values()].filter((r) => r.pullNumber === 4).length, 0, 'no review posted')
-  ok('held back: skipped check, one sticky notice, no model call')
+  ok('held back: skipped check, one sticky notice with the first look, no review')
 
   const release = model.pauseReviews()
   const invCommentId = 454_545
@@ -938,7 +974,11 @@ async function main(): Promise<void> {
   await webhook('pull_request', prPayload('synchronize', 4, { before: inv2, after: inv3 }))
   const inv3Run = await until('check run for the further push', () => completedRun(inv3))
   eq(inv3Run.conclusion, 'skipped', 'further push: held back')
-  eq(model.calls.length, callsBeforeInv3, 'nothing sent to the model for it')
+  eq(
+    model.calls.slice(callsBeforeInv3).map((c) => c.kind),
+    ['first_look'],
+    'only a first look sent to the model for it',
+  )
   await until('the notice says asking again would be incremental from the reviewed commit', () =>
     stickyComments(4)[0]?.body.includes(`squash has reviewed it up to \`${inv1.slice(0, 7)}\` before`)
       ? true

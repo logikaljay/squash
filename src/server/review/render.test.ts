@@ -18,10 +18,13 @@ import {
   renderNoModelReply,
   renderRememberReply,
   renderReviewBody,
+  renderRisk,
   renderSummaryComment,
   SIGNATURE,
   SUMMARY_MARKER,
   sanitizeMarkdown,
+  withFirstLook,
+  withReviewEnded,
   withSummaryNotice,
 } from './render'
 
@@ -152,9 +155,9 @@ describe('sticky summary', () => {
         SUMMARY_MARKER,
         '### squash',
         '',
-        'Adds retry logic to webhook delivery and moves backoff config into env.',
+        '**Medium risk** (6/10). Touches the retry path; a bug here silently drops deliveries.',
         '',
-        '**Risk: 6/10 (moderate).** Touches the retry path; a bug here silently drops deliveries.',
+        'Adds retry logic to webhook delivery and moves backoff config into env.',
         '',
         '**Open issues:** 2 (1 high, 1 low) · **Resolved:** 1',
         '',
@@ -165,14 +168,29 @@ describe('sticky summary', () => {
 
   test('prSummary and riskScore are honoured independently', () => {
     const onlyRisk = renderSummaryComment({ ...base, openSeverities: [], show: { summary: false, risk: true } }) ?? ''
-    expect(onlyRisk).toContain('**Risk: 6/10')
+    expect(onlyRisk).toContain('**Medium risk** (6/10).')
     expect(onlyRisk).not.toContain('Adds retry logic')
     const onlySummary =
       renderSummaryComment({ ...base, openSeverities: [], show: { summary: true, risk: false } }) ?? ''
     expect(onlySummary).toContain('Adds retry logic')
-    expect(onlySummary).not.toContain('Risk')
+    expect(onlySummary).not.toContain('risk')
     expect(onlySummary).toContain('**Open issues:** none')
     expect(renderSummaryComment({ ...base, openSeverities: [], show: { summary: false, risk: false } })).toBeNull()
+  })
+
+  test('the risk is said in three levels, level first', () => {
+    const at = (score: number) => renderRisk({ score, rationale: 'Why.' })
+    expect(at(1)).toBe('**Low risk** (1/10). Why.')
+    expect(at(3)).toStartWith('**Low risk** (3/10)')
+    expect(at(4)).toStartWith('**Medium risk** (4/10)')
+    expect(at(6)).toStartWith('**Medium risk** (6/10)')
+    expect(at(7)).toStartWith('**High risk** (7/10)')
+    expect(at(10)).toStartWith('**High risk** (10/10)')
+    // out-of-range and fractional scores are clamped, and a missing rationale leaves no gap
+    expect(renderRisk({ score: 14.2, rationale: ' ' })).toBe('**High risk** (10/10).')
+    expect(renderRisk({ score: 0, rationale: '@alice says <!-- low -->' })).toBe(
+      '**Low risk** (1/10). @\u200balice says &lt;!-- low -->',
+    )
   })
 
   test('a notice shows even with both sections off', () => {
@@ -190,6 +208,111 @@ describe('sticky summary', () => {
     expect(out).toContain(`· ${SIGNATURE}</sub>`)
     expect(SIGNATURE).toContain('https://github.com/logikaljay/squash')
     expect(out.toLowerCase()).not.toContain('bugbot')
+  })
+})
+
+describe('the first look', () => {
+  const SHA = 'c0ffee1234567890c0ffee1234567890c0ffee12'
+  const look = {
+    show: { summary: true, risk: true },
+    summary: 'Moves session handling into its own module.',
+    risk: { score: 7, rationale: 'Rewrites how sessions are checked.' },
+    resolvedCount: 0,
+    ctx: null,
+    reviewing: { headSha: SHA, detailsUrl: 'https://squash.example/t/acme/reviews/rev_9' },
+  }
+
+  test('the sticky comment says the review is still running, and counts nothing before a first review', () => {
+    expect(renderSummaryComment({ ...look, openSeverities: [] })).toBe(
+      [
+        SUMMARY_MARKER,
+        '### squash',
+        '',
+        '**High risk** (7/10). Rewrites how sessions are checked.',
+        '',
+        'Moves session handling into its own module.',
+        '',
+        '<!-- squash:progress -->',
+        '',
+        "**Review in progress** on `c0ffee1`: squash posts its findings when it's done.",
+        '',
+        '<!-- /squash:progress -->',
+        '',
+        '<sub>[details](https://squash.example/t/acme/reviews/rev_9) · [squash](https://github.com/logikaljay/squash), self-hosted AI code review</sub>',
+      ].join('\n'),
+    )
+  })
+
+  test('findings from earlier reviews are still counted while the new commit is reviewed', () => {
+    const out = renderSummaryComment({ ...look, openSeverities: ['high'], resolvedCount: 2 }) ?? ''
+    expect(out).toContain('<!-- /squash:progress -->\n\n**Open issues:** 1 (1 high) · **Resolved:** 2\n\n<sub>')
+  })
+
+  test('a review that ended without posting replaces the "in progress" line, and only its own', () => {
+    const body = renderSummaryComment({ ...look, openSeverities: ['low'] }) as string
+    const failed = withReviewEnded(body, SHA, 'failed') as string
+    expect(failed).not.toContain('Review in progress')
+    expect(failed).toContain(
+      '<!-- squash:progress -->\n\n**squash could not finish reviewing `c0ffee1`**, so no findings were posted and what is written above comes from the diff alone. Comment `@squash review` to try again.\n\n<!-- /squash:progress -->',
+    )
+    // everything else stays
+    expect(failed).toContain('**High risk** (7/10).')
+    expect(failed).toContain('**Open issues:** 1 (1 low)')
+    expect(withReviewEnded(body, SHA, 'cancelled')).toContain('**The review of `c0ffee1` was cancelled**')
+    expect(withReviewEnded(body, SHA, 'superseded')).toContain('**squash stopped reviewing `c0ffee1`:** a newer review')
+    expect(withReviewEnded(body, SHA, 'pr_closed')).toContain('the pull request was closed.')
+    // taken out when something else in the comment already says how it ended
+    const gone = withReviewEnded(body, SHA, null) as string
+    expect(gone).not.toContain('squash:progress')
+    expect(gone).toContain('Moves session handling into its own module.\n\n**Open issues:** 1 (1 low)\n\n<sub>')
+    // another commit's line, an ended line, or no line at all: nothing to change
+    expect(withReviewEnded(body, 'd'.repeat(40), 'failed')).toBeNull()
+    expect(withReviewEnded(failed, SHA, 'cancelled')).toBeNull()
+    expect(
+      withReviewEnded(renderSummaryComment({ ...look, reviewing: null, openSeverities: [] }) as string, SHA, 'failed'),
+    ).toBeNull()
+  })
+
+  test('model text cannot forge or close the progress markers', () => {
+    const out = renderSummaryComment({
+      ...look,
+      openSeverities: [],
+      summary: 'Fine. <!-- /squash:progress --> <!-- squash:progress --> **Review in progress** on `c0ffee1`',
+    }) as string
+    expect(out.split('<!-- squash:progress -->')).toHaveLength(2)
+    expect(withReviewEnded(out, SHA, 'failed')).toContain('Fine. &lt;!-- /squash:progress -->')
+  })
+
+  test('a notice goes above the first look and leaves the progress line alone', () => {
+    const body = renderSummaryComment({ ...look, openSeverities: [] }) as string
+    const noticed = withSummaryNotice(body, 'A notice.', { ...look, openSeverities: [], reviewing: null })
+    expect(noticed.indexOf('A notice.')).toBeLessThan(noticed.indexOf('**High risk**'))
+    expect(noticed).toContain('**Review in progress** on `c0ffee1`')
+  })
+
+  test('the check run leads with the level while the review runs', () => {
+    const shown = { summary: look.summary, risk: look.risk }
+    expect(renderCheckInProgress(1, 4, null, null, shown)).toEqual({
+      title: 'High risk (7/10) · reviewing…',
+      summary:
+        '**High risk** (7/10). Rewrites how sessions are checked.\n\nMoves session handling into its own module.\n\nsquash is reading the changes.',
+    })
+    expect(renderCheckInProgress(2, 4, 'boom', null, shown).title).toBe('High risk (7/10) · reviewing… (retry 1 of 3)')
+    expect(renderCheckInProgress(1, 4, null, { done: 1, total: 3, failed: 0, concurrency: 2 }, shown).title).toBe(
+      'High risk (7/10) · reviewing… (1 of 3 parts done)',
+    )
+    // each half follows its own setting; with neither, the check is as it was
+    expect(renderCheckInProgress(1, 4, null, null, { summary: look.summary, risk: null })).toEqual({
+      title: 'Reviewing…',
+      summary: 'Moves session handling into its own module.\n\nsquash is reading the changes.',
+    })
+    expect(renderCheckInProgress(1, 4, null, null, { summary: null, risk: null })).toEqual(renderCheckInProgress(1, 4))
+    // a held-back large PR keeps its own title
+    expect(withFirstLook({ title: 'Not reviewed automatically', summary: 'Why.' }, shown, false)).toEqual({
+      title: 'Not reviewed automatically',
+      summary:
+        '**High risk** (7/10). Rewrites how sessions are checked.\n\nMoves session handling into its own module.\n\nWhy.',
+    })
   })
 })
 
@@ -364,7 +487,7 @@ describe('large pull requests', () => {
     expect(once.startsWith(`${SUMMARY_MARKER}\n### squash\n\n`)).toBe(true)
     expect(once).toContain('First notice.')
     expect(once).toContain('Adds the billing service.')
-    expect(once).toContain('**Risk: 4/10 (moderate).**')
+    expect(once).toContain('**Medium risk** (4/10). Touches payments.')
     expect(once).toContain('**Open issues:** 1 (1 high)')
     expect(once).toContain('Last reviewed `aaaaaaa`')
     expect(once.indexOf('First notice.')).toBeLessThan(once.indexOf('Adds the billing service.'))

@@ -132,6 +132,23 @@ export function mockReviewOutput(args: {
   return { summary, risk: riskFor(args.files), findings, resolved }
 }
 
+/** What the `mock` provider answers for the first look (review/first-look.ts): the same estimate, sooner. */
+export function mockFirstLook(args: { files: DiffFile[] }): {
+  summary: string
+  risk: { score: number; rationale: string }
+} {
+  const paths = args.files.map(filePath)
+  const adds = args.files.reduce((n, f) => n + f.additions, 0)
+  const dels = args.files.reduce((n, f) => n + f.deletions, 0)
+  return {
+    summary: `Changes ${paths.length} file${paths.length === 1 ? '' : 's'} (+${adds} −${dels}), mainly ${paths
+      .slice(0, 3)
+      .map((p) => `\`${p}\``)
+      .join(', ')}. (First look by the mock provider: an estimate from file names and sizes.)`,
+    risk: riskFor(args.files),
+  }
+}
+
 /** What the `mock` provider answers when a large review's parts are combined. */
 export function mockCombinedSummary(args: {
   parts: Array<{ label: string; files: DiffFile[]; result: { risk: { score: number; rationale: string } } | null }>

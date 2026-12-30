@@ -119,8 +119,31 @@ export interface PromptInput {
   previous?: { summary: string | null; riskScore: number | null; riskRationale: string | null } | null
   /** Every path the PR touches (incremental mode shows only some of them). */
   allChangedPaths?: string[]
+  /** The first look squash already posted for this commit (review/first-look.ts), to refine. */
+  firstLook?: PostedFirstLook | null
   /** Set when this run reviews one part of a large PR (review/split.ts). */
   part?: PartContext
+}
+
+/** The summary and risk of the first look, as posted before the review started. */
+export interface PostedFirstLook {
+  summary: string
+  risk: { score: number; rationale: string }
+}
+
+/**
+ * Tells the reviewer what is already on the pull request, so its own summary and risk refine the
+ * first look instead of rewording it. The first look was written from PR content: fenced.
+ */
+function firstLookSection(look: PostedFirstLook, fence: (label: string, content: string) => string): string[] {
+  return [
+    '## Summary and risk already posted',
+    'Before this review started, squash posted the first look below on the pull request: a summary and risk score written from the diff alone. Yours replace them when the review is posted. Keep what still holds, and change what your reading of the code shows to be wrong or missing; do not reword it or move the score without a reason.',
+    fence(
+      'first-look',
+      `${truncate(look.summary.trim(), 4000)}\nRisk ${look.risk.score}/10: ${truncate(look.risk.rationale.trim(), 1000)}`,
+    ),
+  ]
 }
 
 export interface PartContext {
@@ -143,7 +166,7 @@ export function makeFence(): (label: string, content: string) => string {
   }
 }
 
-const EXCLUSION_LABEL: Record<ExclusionReason, string> = {
+export const EXCLUSION_LABEL: Record<ExclusionReason, string> = {
   lockfile: 'lockfile',
   generated: 'generated',
   vendored: 'vendored',
@@ -187,14 +210,19 @@ export function buildReviewPrompt(input: PromptInput): string {
     )
   }
 
+  // The first look, when there is one, was written for this commit from the whole PR's diff: it
+  // is what the reviewer updates, in place of the last review's summary.
+  const look = input.part ? null : (input.firstLook ?? null)
   if (input.mode === 'incremental' && !input.part) {
     const prev = input.previous
     parts.push('## The PR so far')
     parts.push(
-      'Your summary and risk score describe the WHOLE pull request, not just this increment. Update the previous ones (below) to account for the new changes.',
+      look
+        ? 'Your summary and risk score describe the WHOLE pull request, not just this increment.'
+        : 'Your summary and risk score describe the WHOLE pull request, not just this increment. Update the previous ones (below) to account for the new changes.',
     )
-    if (prev?.summary) parts.push(fence('previous-summary', prev.summary))
-    if (prev?.riskScore) parts.push(`Previous risk: ${prev.riskScore}/10. ${prev.riskRationale ?? ''}`.trim())
+    if (!look && prev?.summary) parts.push(fence('previous-summary', prev.summary))
+    if (!look && prev?.riskScore) parts.push(`Previous risk: ${prev.riskScore}/10. ${prev.riskRationale ?? ''}`.trim())
     if (input.allChangedPaths?.length)
       parts.push(
         `All files changed by the PR: ${input.allChangedPaths
@@ -203,6 +231,8 @@ export function buildReviewPrompt(input: PromptInput): string {
           .join(', ')}${input.allChangedPaths.length > 200 ? ', …' : ''}`,
       )
   }
+
+  if (look) parts.push(...firstLookSection(look, fence))
 
   parts.push('## Title and description (untrusted)')
   parts.push(fence('pr', `Title: ${input.pr.title}\n\n${truncate(input.pr.body?.trim() || '(no description)', 8000)}`))
@@ -311,6 +341,8 @@ export interface CombineInput {
     result: { summary: string; risk: { score: number; rationale: string } } | null
   }>
   findings: Array<{ severity: string; path: string; title: string }>
+  /** The first look squash already posted for this commit, to refine. */
+  firstLook?: PostedFirstLook | null
 }
 
 export function buildCombinePrompt(input: CombineInput): string {
@@ -323,6 +355,7 @@ export function buildCombinePrompt(input: CombineInput): string {
     if (prev?.summary) out.push('Previous summary of the whole pull request:', fence('previous-summary', prev.summary))
     if (prev?.riskScore) out.push(`Previous risk: ${prev.riskScore}/10. ${prev.riskRationale ?? ''}`.trim())
   }
+  if (input.firstLook) out.push(...firstLookSection(input.firstLook, fence))
   out.push('## Parts')
   for (const p of input.parts) {
     const head = `### Part ${p.index}: ${p.label} (${p.files} files, ${fmt(p.changedLines)} changed lines)`

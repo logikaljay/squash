@@ -14,6 +14,7 @@ import {
 import { PrStateBadge, ReviewStatusBadge, RiskScore, SeverityBadge } from '@/components/status'
 import { isAppError } from '@/lib/errors'
 import { pageTitle, shortSha } from '@/lib/format'
+import { RISK_LEVEL_LABELS, riskLevel } from '@/lib/risk'
 import { getReview } from '@/server/fns/reviews'
 
 export const Route = createFileRoute('/_authed/t/$teamSlug/reviews/$reviewId')({
@@ -114,7 +115,17 @@ function ReviewPage() {
           <OutcomeBanner review={r} />
 
           {r.summary || r.riskScore != null ? (
-            <Section title="Summary">
+            <Section
+              title="Summary"
+              // Until a review completes, what is here is the first look squash takes at the diff.
+              description={
+                pending
+                  ? "From a first look at the diff. The review replaces it when it's done."
+                  : r.status !== 'completed'
+                    ? 'From a first look at the diff. This commit was not reviewed.'
+                    : undefined
+              }
+            >
               <div className="flex flex-col gap-4 rounded-lg border bg-card p-4">
                 {r.summary ? (
                   <p className="text-pretty whitespace-pre-line">
@@ -124,7 +135,7 @@ function ReviewPage() {
                 {r.riskScore != null ? (
                   <div className="flex flex-col gap-1.5 border-t pt-4 sm:flex-row sm:items-baseline sm:gap-4">
                     <div className="flex shrink-0 items-center gap-3">
-                      <span className="text-muted-foreground">Risk</span>
+                      <span className="text-muted-foreground">{RISK_LEVEL_LABELS[riskLevel(r.riskScore)]}</span>
                       <RiskScore score={r.riskScore} />
                     </div>
                     {r.riskRationale ? <p className="text-pretty text-muted-foreground">{r.riskRationale}</p> : null}

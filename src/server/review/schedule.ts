@@ -275,6 +275,9 @@ export function recordHeldBack(args: { reviewId: string; reason: HeldReason; not
       .orderBy(desc(reviews.createdAt))
       .limit(1)
       .get()
+    // The first look (review/first-look.ts) is the only thing a held-back review sends to a model:
+    // its summary, risk and tokens are on the row already and stay; without one, nothing was sent.
+    const looked = row.riskScore !== null
     const patch = {
       status: 'skipped' as const,
       skipReason: args.reason,
@@ -283,18 +286,30 @@ export function recordHeldBack(args: { reviewId: string; reason: HeldReason; not
       trigger: row.trigger,
       requestedBy: row.requestedBy,
       checkRunId: row.checkRunId,
-      // nothing was sent to a model
       mode: null,
       baseSha: null,
-      providerId: null,
-      providerKind: null,
-      model: null,
+      providerId: looked ? row.providerId : null,
+      providerKind: looked ? row.providerKind : null,
+      model: looked ? row.model : null,
+      summary: looked ? row.summary : null,
+      riskScore: looked ? row.riskScore : null,
+      riskRationale: looked ? row.riskRationale : null,
       durationMs: null,
       finishedAt: now,
     }
     if (prev?.status === 'skipped' && isHeldReason(prev.skipReason)) {
+      // One row follows the PR: it describes the latest commit, and its tokens are what every
+      // first look of the held-back pushes cost together.
+      const add = (a: number | null, b: number | null) => (a === null && b === null ? null : (a ?? 0) + (b ?? 0))
       tx.update(reviews)
-        .set({ ...patch, createdAt: now, startedAt: null })
+        .set({
+          ...patch,
+          inputTokens: add(prev.inputTokens, row.inputTokens),
+          outputTokens: add(prev.outputTokens, row.outputTokens),
+          costUsd: add(prev.costUsd, row.costUsd),
+          createdAt: now,
+          startedAt: null,
+        })
         .where(eq(reviews.id, prev.id))
         .run()
       tx.delete(reviews).where(eq(reviews.id, row.id)).run()
