@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=http://127.0.0.1:7420/schema/deploykit.json
+# squash on deploykit: one container on punchy, public so GitHub can deliver webhooks.
+# First run: `dk logs web` prints a /setup link; open it to connect the GitHub App, then add a
+# model in the UI. Those credentials are stored on the data volume, encrypted with SQUASH_SECRET.
+project: squash
+placement: { backends: [punchy] }
+services:
+  web:
+    # The image CI publishes for each commit on main (.github/workflows/image.yml).
+    # To deploy a newer commit: wait for its Image run, change the tag, dk up.
+    image: ghcr.io/logikaljay/squash:sha-6ed26d7
+    port: 3000
+    expose: [public]   # GitHub delivers webhooks to /api/webhooks/github
+    domains: [squash.dk.convoy.co.nz]
+    env:
+      # Exactly the public address: the GitHub App's webhook and sign-in URLs are built from it.
+      SQUASH_URL: https://squash.dk.convoy.co.nz
+      # Encrypts every credential in the database. Changing it makes them unreadable.
+      SQUASH_SECRET: ${{ secrets.SQUASH_SECRET }}
+      # The image has no Claude Code (Anthropic's licence). This downloads the official CLI at
+      # start, checks its signature, and keeps it on the data volume, for the Claude
+      # subscription provider. Remove it if you only use API keys or Codex.
+      SQUASH_INSTALL_CLAUDE_CODE: "1"
+    healthcheck:
+      path: /api/health
+      timeout: 5m   # the first start downloads Claude Code before it serves
+    volumes:
+      # The database, the git cache of watched repositories, review checkouts, Claude Code.
+      # Exactly one container may use it: SQLite is a file.
+      - { name: data, mount: /data, size: 20Gi, storage: turso-f1 }
