@@ -485,6 +485,13 @@ crashed process. `SQUASH_WORKER=off` disables it; `SQUASH_REVIEW_CONCURRENCY` (d
   over each time; a job already running finishes on the copy that started it. This is why job code
   never uses a lazy `import()`: after a dev-server restart it fails on the old copy.
 - Concurrency is per kind: `review.run` ≤ `SQUASH_REVIEW_CONCURRENCY`, every other kind ≤ 4.
+- **Long lane.** A handler that turns out to be long (a review in parts, §9.3a) calls
+  `ctx.enterLongLane({ signal?, onWait? })`. A kind's long jobs may hold all but one of its slots
+  (`longLimitFor` = max(1, limit − 1)), so a long review never leaves the short ones waiting: with the
+  default 2, one large review runs at a time and one slot is always left for everything else. When that
+  share is full the job hands its slot back (a new job may take it), `onWait` runs, and the promise
+  resolves when its turn comes: waiting long jobs go oldest first, before any new claim. It rejects if
+  the job's signal or `signal` aborts meanwhile. State is in-process; a restart re-queues the job.
 - `dedupeKey`: while a job with that key is still **queued**, `enqueue` replaces its payload/runAt/
   maxAttempts (and resets attempts) instead of adding a second job. A running job is untouched; the
   new job queues behind it.
@@ -666,7 +673,12 @@ per engine (`anthropic.ts`, `openai.ts`, `mock.ts`, `cli/claude-code.ts`, `cli/c
     the first tool list instead of behind Codex's `tool_search`. The model sees them as namespace
     `mcp__squash`; `--json` reports calls as `mcp_tool_call` items (`server` `squash`). `auth.json` is
     written into `$CODEX_HOME`, read back after every run (success or not) and, if Codex refreshed it and
-    it parses, re-encrypted onto the provider row. Runs are serialised per provider.
+    it parses, re-encrypted onto the provider row. Runs are serialised per provider (`KeyedLock`, so
+    refreshes never race), in order, except that `background` runs (`AgentRequest.background`: the parts of
+    a review in parts) let every other waiting run go first, so a first look or a single-pass review waits
+    at most for the run in progress. A run's timeout starts when its turn comes (`RunContext` with
+    `{ start: false }`, started inside the lock), not while it waits; the caller's signal takes it out of
+    the queue; `AgentResult.queuedMs` says how long it waited.
   - Both engines append a short "Reading the repository" section to the system prompt naming the
     `squash` server's tools. Verified without inference: both real CLIs, pointed at a local fake model
     API, load the server, offer exactly these tools, run them without prompting and keep confinement
@@ -786,8 +798,12 @@ per engine (`anthropic.ts`, `openai.ts`, `mock.ts`, `cli/claude-code.ts`, `cli/c
      Rules are loaded per part for its paths. Open findings go to the part owning their path, else the
      part with the longest common directory (`partForPath`). No previous summary (parts describe
      themselves).
+   - *Its turn* (§7, long lane): before its first part a review in parts calls `enterLongLane`, so large
+     reviews never take the last review slot. If earlier large reviews fill their share it hands its slot
+     back and waits (log "waiting for an earlier large review to finish …"; check run "Waiting for another
+     large review", with the first look); the time budget below starts only when its turn comes.
    - *Running* (`runParts`): at most `SQUASH_REVIEW_PART_CONCURRENCY` (3; `codex` → 1) at a time, in part
-     order, each with `AGENT_LIMITS`. Per part up to 3 attempts in process for retryable failures
+     order, each with `AGENT_LIMITS` and `background: true` (§8: on Codex, other reviews' calls go first). Per part up to 3 attempts in process for retryable failures
      (Retry-After honoured, else 15 s / 45 s); any `rate_limit` drops concurrency to 1. `auth`/`config`
      failures, or a Retry-After over 5 min, abort every running part and throw (the review then fails or
      is re-queued exactly like a single pass). Whole-review budget 2 h (`PART_RUN.timeBudgetMs`): running
@@ -839,9 +855,12 @@ per engine (`anthropic.ts`, `openai.ts`, `mock.ts`, `cli/claude-code.ts`, `cli/c
      (the budget above, a system prompt that says to skim and answer at once, the lightest reasoning the
      model offers) and short: an attempt that gets no answer in 25 s is given up and tried **once** more with
      the same prompt (`runFirstLook`; only a `timeout` is retried, never another error or an abort), so a
-     model that never answers holds the review up for at most 50 s. `run.ts` logs what it cost in time:
+     model that never answers holds the review up for at most 50 s. On Codex the 25 s start when the call's
+     turn comes (§8): it waits for the run in progress (at most one part of a review in parts, since parts
+     let it go first) without using up its time. `run.ts` logs what it cost in time:
      "first look in 6.2 s on codex gpt-… (attempt 1; … tokens), 9.8 s after the review started (check run
-     0.6 s, checkout 3.1 s, diff 0.1 s)" and "first look posted 10.9 s after the review started".
+     0.6 s, checkout 3.1 s, diff 0.1 s)" (with "; 4.0 s of it queued behind another run on this provider"
+     when it waited) and "first look posted 10.9 s after the review started".
    - *Never fails the review*: any error but an abort is logged and the review goes on without it (its own
      summary and risk arrive at the end, as before). It runs **before** the review, not beside it: Codex
      serialises runs per provider, and the reviewer is given the result.
@@ -1090,7 +1109,7 @@ account adds them at once; otherwise the invite is accepted at their first sign-
 | `SQUASH_ADMINS` | unset | GitHub logins (comma/space separated) that are always instance admins (§12). |
 | `SQUASH_SIGNUPS` | `invite` | `invite`: only the first user and invited GitHub logins may sign in. `open`: anyone. |
 | `SQUASH_WORKER` | `on` | `off` stops this process from running jobs (reviews, syncs, learning): they stay queued. There is no separate worker process; squash is one process (§2), so `off` is only for maintenance or debugging — webhooks are still accepted and queued. |
-| `SQUASH_REVIEW_CONCURRENCY` | `2` | Parallel reviews. |
+| `SQUASH_REVIEW_CONCURRENCY` | `2` | Parallel reviews. Reviews in parts take at most all but one of them (one when this is 1 or 2), §7. |
 | `SQUASH_REVIEW_LARGE_PRS` | `request` | `request`: PRs of more than one part are reviewed only on `@squash review` / "Review now" (§5, §9.3a). `auto`: automatic triggers review them too. |
 | `SQUASH_REVIEW_MAX_LINES_MANUAL` | `100000` | Review ceiling (changed lines in reviewable files) for `@squash review` / "Review now" (§9.3a); never below `SQUASH_REVIEW_MAX_LINES`. |
 | `SQUASH_REVIEW_MAX_LINES` | `40000` | The same for automatic reviews; only matters with `SQUASH_REVIEW_LARGE_PRS=auto` (otherwise automatic reviews are single-part). |

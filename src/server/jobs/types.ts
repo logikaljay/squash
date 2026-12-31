@@ -20,6 +20,14 @@ export interface JobContext {
   attempt: number
   /** Aborted on shutdown (after a grace period). Pass it to fetch/LLM calls. */
   signal: AbortSignal
+  /**
+   * Says that this job will run for a long time (a review in parts). A kind's long jobs may hold
+   * all but one of its slots (`longLimitFor`), so the short ones always keep one. When that share
+   * is full, the job hands its slot back, `onWait` is called, and the promise resolves when its
+   * turn comes (oldest first, ahead of new jobs). It rejects if `signal` (or the job's own signal)
+   * aborts while it waits. Calling it again changes nothing.
+   */
+  enterLongLane: (options?: { signal?: AbortSignal; onWait?: () => void }) => Promise<void>
 }
 
 export type JobHandler<K extends JobKind> = (payload: JobPayloads[K], ctx: JobContext) => Promise<void>

@@ -14,6 +14,7 @@ import { registerReviewJobs } from './jobs'
 import { PART_RUN } from './parts'
 import { COMBINE_SYSTEM } from './prompt'
 import { SUMMARY_MARKER } from './render'
+import { runReview } from './run'
 import type { ReviewOutput } from './schema'
 import { cancelReview } from './service'
 import { GitFixture } from './testing/git-fixture'
@@ -537,8 +538,12 @@ describe('a large pull request is reviewed in parts', () => {
       expect(r.prompt).toContain('- bun.lock (lockfile)')
       expect(r.prompt).toContain('Report findings only on files in your part')
       expect(r.workspaceDir).toBe(partReqs[0]?.workspaceDir as string)
+      // parts queue behind calls someone is waiting on (Codex runs one at a time)
+      expect(r.background).toBe(true)
     }
     const combine = h.requests[2]
+    expect(combine?.background).toBeUndefined()
+    expect(h.firstLooks[0]?.background).toBeUndefined()
     expect(combine?.system).toBe(COMBINE_SYSTEM)
     expect(combine?.workspaceDir).toBeUndefined()
     expect(combine?.prompt).toContain('### Part 1: src/ (common/, rates/) (5 files, 1,900 changed lines)')
@@ -724,6 +729,45 @@ describe('a large pull request is reviewed in parts', () => {
 
 const sticky = () => [...h.gh.issueComments.values()][0]?.body ?? ''
 const LARGE_NOTICE = '**squash reviews large pull requests only when asked.**'
+
+describe('the long lane', () => {
+  /** A stand-in for `JobContext.enterLongLane` that waits, and records what was on GitHub meanwhile. */
+  function waitingLane() {
+    const seen: { calls: number; title?: string; partsSoFar?: number } = { calls: 0 }
+    const enterLongLane = async (options?: { signal?: AbortSignal; onWait?: () => void }) => {
+      seen.calls++
+      options?.onWait?.()
+      await Bun.sleep(20) // the check run update is chained, not awaited
+      const review = allReviews()[0]
+      seen.title = h.gh.checkRuns.get(review?.checkRunId as number)?.output.title
+      seen.partsSoFar = h.requests.filter((r) => partOf(r)).length
+    }
+    return { seen, enterLongLane }
+  }
+
+  test('a review in parts waits for its turn before any part, and its check run says why', async () => {
+    const head = openLargePr()
+    await askForReview(head)
+    const lane = waitingLane()
+    await runReview(allReviews()[0]?.id as string, { enterLongLane: lane.enterLongLane })
+    expect(lane.seen.calls).toBe(1)
+    expect(lane.seen.partsSoFar).toBe(0)
+    expect(lane.seen.title).toEndWith('waiting for another large review')
+    // once its turn came, the parts ran and the review was published
+    expect(h.requests.filter((r) => partOf(r))).toHaveLength(2)
+    expect(allReviews()[0]).toMatchObject({ status: 'completed', headSha: head })
+  })
+
+  test('a single-pass review never enters it', async () => {
+    const head = openPr()
+    await handlePullRequestEvent(prEvent(s, 'opened', { headSha: head }))
+    const lane = waitingLane()
+    await runReview(allReviews()[0]?.id as string, { enterLongLane: lane.enterLongLane })
+    expect(lane.seen.calls).toBe(0)
+    expect(allReviews()[0]).toMatchObject({ status: 'completed', headSha: head })
+    expect(h.requests.every((r) => r.background === undefined)).toBe(true)
+  })
+})
 
 describe('large pull requests wait for an explicit request', () => {
   test('opened and pushed to: held back once, one refreshed row, only a first look, nothing repeated', async () => {
@@ -1126,12 +1170,26 @@ describe('a running review in parts finishes on its own commit', () => {
   test('a newer explicit request stops it', async () => {
     const head1 = openLargePr()
     let head2 = ''
-    await reviewWith(head1, async () => {
-      head2 = fx.commit('more', { 'src/b.ts': 'export const b = 1\n' })
-      fx.publishPr(1)
-      await handlePullRequestEvent(prEvent(s, 'synchronize', { headSha: head2 }))
-      await askForReview(head2, 'carol')
-    })
+    await askForReview(head1)
+    let fired = false
+    let newer: Promise<unknown> = Promise.resolve()
+    h.engineRun = async (req) => {
+      if (!fired && partOf(req)) {
+        fired = true
+        head2 = fx.commit('more', { 'src/b.ts': 'export const b = 1\n' })
+        fx.publishPr(1)
+        await handlePullRequestEvent(prEvent(s, 'synchronize', { headSha: head2 }))
+        await askForReview(head2, 'carol')
+        // The newer review is in parts too, so it waits in the long lane until the stopped one has
+        // let go of it: it runs beside this call, not inside it (as `reviewWith` would).
+        newer = runJobs()
+      }
+      if (req.signal?.aborted) throw req.signal.reason
+      return req.mockOutput?.()
+    }
+    await runJobs()
+    await newer
+    h.engineRun = null
     const [large, next] = allReviews()
     expect(large).toMatchObject({ status: 'superseded', headSha: head1 })
     expect(h.gh.checkRuns.get(large?.checkRunId as number)).toMatchObject({ conclusion: 'cancelled' })

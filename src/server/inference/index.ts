@@ -58,6 +58,12 @@ export interface AgentRequest<T> {
    */
   effort?: 'low'
   /**
+   * `true` for one part of a review in parts: a call nobody waits on by itself. An engine that has
+   * to queue runs (Codex runs one at a time per provider) lets every other call go before it, so a
+   * first look or a single-pass review waits at most for the part already running.
+   */
+  background?: boolean
+  /**
    * What the `mock` engine returns for this request (dev, tests, demos). Callers that want to work
    * without real inference supply it; every other engine ignores it.
    */
@@ -74,7 +80,10 @@ export interface AgentResult<T> {
   output: T
   usage: AgentUsage
   steps: number
+  /** The run itself, from when it started (not counting `queuedMs`). */
   durationMs: number
+  /** How long the call waited for another run before its own started (Codex); absent when it never queues. */
+  queuedMs?: number
 }
 
 export type TestResult = { ok: true } | { ok: false; error: string }

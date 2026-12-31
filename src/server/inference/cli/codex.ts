@@ -350,7 +350,7 @@ export class CodexEngine implements InferenceEngine {
       // A tiny real turn is the only way to prove the ChatGPT login still works (it may also
       // refresh the tokens, which are written back like after any run).
       const models = model ? null : await this.listModels().catch(() => CODEX_FALLBACK_MODELS)
-      const ctx = new RunContext(undefined, 120_000)
+      const ctx = new RunContext(undefined, 120_000, { start: false })
       try {
         const result = await this.execute({
           model: model || models?.[0]?.id || 'gpt-5.5',
@@ -376,7 +376,8 @@ export class CodexEngine implements InferenceEngine {
   }
 
   async run<T>(req: AgentRequest<T>): Promise<AgentResult<T>> {
-    const ctx = new RunContext(req.signal, req.timeoutMs)
+    // The clock starts when this run's turn comes (`execute`), not while it waits for another.
+    const ctx = new RunContext(req.signal, req.timeoutMs, { start: false })
     try {
       const output = outputSchema(req.schema)
       const system = req.workspaceDir
@@ -390,6 +391,7 @@ export class CodexEngine implements InferenceEngine {
         workspaceDir: req.workspaceDir,
         maxSteps: req.maxSteps,
         effort: req.effort,
+        background: req.background,
         ctx,
       })
       if (!result.completed) throw classifyCliText(result.error ?? '')
@@ -402,7 +404,13 @@ export class CodexEngine implements InferenceEngine {
       }
       const checked = validateOutput(req.schema, candidate, output.wrapped)
       if (!checked.ok) throw new InferenceError('invalid_output', checked.error)
-      return { output: checked.value, usage: result.usage, steps: Math.max(1, result.turns), durationMs: ctx.elapsedMs }
+      return {
+        output: checked.value,
+        usage: result.usage,
+        steps: Math.max(1, result.turns),
+        durationMs: ctx.elapsedMs,
+        queuedMs: result.queuedMs,
+      }
     } catch (error) {
       throw stopOr(ctx.stopReason, error)
     } finally {
@@ -410,7 +418,11 @@ export class CodexEngine implements InferenceEngine {
     }
   }
 
-  /** One serialised `codex exec` with auth.json staged in, and captured back out afterwards. */
+  /**
+   * One serialised `codex exec` with auth.json staged in, and captured back out afterwards. Runs
+   * for one provider queue for `runLock` (background runs last); `ctx`'s clock starts when this
+   * run's turn comes, and its signal takes the run out of the queue.
+   */
   private async execute(args: {
     model: string
     prompt: string
@@ -418,6 +430,7 @@ export class CodexEngine implements InferenceEngine {
     workspaceDir: string | undefined
     maxSteps: number | undefined
     effort?: 'low'
+    background?: boolean
     ctx: RunContext
   }): Promise<{
     completed: boolean
@@ -428,88 +441,97 @@ export class CodexEngine implements InferenceEngine {
     commandsAttempted: number
     fileChanges: number
     toolCalls: CliToolCall[]
+    queuedMs: number
   }> {
     const binary = this.resolveBinary()
     const workspaceDir = args.workspaceDir ? path.resolve(args.workspaceDir) : undefined
     const runtime = workspaceDir ? resolveMcpRuntime(this.options.mcpRuntime) : null
-    return runLock.run(this.options.lockKey, async () => {
-      args.ctx.throwIfStopped()
-      const authJson = await this.options.loadAuthJson()
-      const home = await makeTempHome('codex')
-      const codexHome = path.join(home.dir, '.codex')
-      const authFile = path.join(codexHome, 'auth.json')
-      try {
-        await mkdir(codexHome, { recursive: true, mode: 0o700 })
-        await writeFile(authFile, authJson, { mode: 0o600 })
-        const schemaFile = path.join(home.dir, 'schema.json')
-        const lastMessageFile = path.join(home.dir, 'last-message.txt')
-        await writeFile(schemaFile, JSON.stringify(args.schema), { mode: 0o600 })
-        const cwd = workspaceDir ?? path.join(home.dir, 'tmp')
-        let mcpConfig: string[] = []
-        if (runtime && workspaceDir) {
-          const serverHome = path.join(home.dir, 'mcp')
-          await mkdir(serverHome, { recursive: true, mode: 0o700 })
-          const launch = buildMcpLaunch({
-            ...runtime,
-            workspaceDir,
-            serverHome,
-            maxToolCalls: runLimits(args.maxSteps).maxToolCalls,
-            parentEnv: this.parentEnv,
-          })
-          mcpConfig = buildCodexMcpConfig(launch, path.dirname(runtime.script))
-        }
-        let proc: Awaited<ReturnType<typeof runProcess>>
+    const queuedAt = Date.now()
+    return runLock.run(
+      this.options.lockKey,
+      async () => {
+        const queuedMs = Date.now() - queuedAt
+        args.ctx.start()
+        args.ctx.throwIfStopped()
+        const authJson = await this.options.loadAuthJson()
+        const home = await makeTempHome('codex')
+        const codexHome = path.join(home.dir, '.codex')
+        const authFile = path.join(codexHome, 'auth.json')
         try {
-          proc = await runProcess({
-            command: binary,
-            args: buildCodexArgs({
-              model: args.model,
+          await mkdir(codexHome, { recursive: true, mode: 0o700 })
+          await writeFile(authFile, authJson, { mode: 0o600 })
+          const schemaFile = path.join(home.dir, 'schema.json')
+          const lastMessageFile = path.join(home.dir, 'last-message.txt')
+          await writeFile(schemaFile, JSON.stringify(args.schema), { mode: 0o600 })
+          const cwd = workspaceDir ?? path.join(home.dir, 'tmp')
+          let mcpConfig: string[] = []
+          if (runtime && workspaceDir) {
+            const serverHome = path.join(home.dir, 'mcp')
+            await mkdir(serverHome, { recursive: true, mode: 0o700 })
+            const launch = buildMcpLaunch({
+              ...runtime,
+              workspaceDir,
+              serverHome,
+              maxToolCalls: runLimits(args.maxSteps).maxToolCalls,
+              parentEnv: this.parentEnv,
+            })
+            mcpConfig = buildCodexMcpConfig(launch, path.dirname(runtime.script))
+          }
+          let proc: Awaited<ReturnType<typeof runProcess>>
+          try {
+            proc = await runProcess({
+              command: binary,
+              args: buildCodexArgs({
+                model: args.model,
+                cwd,
+                schemaFile,
+                lastMessageFile,
+                mcpConfig,
+                effort: args.effort,
+              }),
+              env: buildCodexEnv({ home: home.dir, parentEnv: this.parentEnv }),
               cwd,
-              schemaFile,
-              lastMessageFile,
-              mcpConfig,
-              effort: args.effort,
-            }),
-            env: buildCodexEnv({ home: home.dir, parentEnv: this.parentEnv }),
-            cwd,
-            stdin: args.prompt,
-            signal: args.ctx.signal,
+              stdin: args.prompt,
+              signal: args.ctx.signal,
+            })
+          } finally {
+            // Whatever happened, keep the refreshed login (Codex rotates refresh tokens).
+            await this.captureRefreshedAuth(authFile, authJson)
+          }
+          const stopped = args.ctx.stopReason
+          if (stopped) {
+            throw timeoutWithProgress(stopped, redact(describeCodexProgress(proc.stdout), secretsIn(authJson)))
+          }
+          const parsed = parseCodexEvents(proc.stdout)
+          this.options.onRunInfo?.({
+            toolCalls: parsed.toolCalls,
+            mcpServerStatus: null,
+            availableTools: null,
+            permissionDenials: [],
           })
+          const lastMessage = await readFile(lastMessageFile, 'utf8').catch(() => null)
+          const secrets = secretsIn(authJson)
+          return {
+            completed: parsed.completed,
+            error: parsed.error
+              ? redact(parsed.error, secrets)
+              : parsed.completed
+                ? null
+                : redact(proc.stderr.slice(-2000), secrets) || null,
+            lastMessage: lastMessage?.trim() ? lastMessage : parsed.lastAgentMessage,
+            usage: parsed.usage,
+            turns: parsed.turns,
+            commandsAttempted: parsed.commandsAttempted,
+            fileChanges: parsed.fileChanges,
+            toolCalls: parsed.toolCalls,
+            queuedMs,
+          }
         } finally {
-          // Whatever happened, keep the refreshed login (Codex rotates refresh tokens).
-          await this.captureRefreshedAuth(authFile, authJson)
+          await home.cleanup()
         }
-        const stopped = args.ctx.stopReason
-        if (stopped) {
-          throw timeoutWithProgress(stopped, redact(describeCodexProgress(proc.stdout), secretsIn(authJson)))
-        }
-        const parsed = parseCodexEvents(proc.stdout)
-        this.options.onRunInfo?.({
-          toolCalls: parsed.toolCalls,
-          mcpServerStatus: null,
-          availableTools: null,
-          permissionDenials: [],
-        })
-        const lastMessage = await readFile(lastMessageFile, 'utf8').catch(() => null)
-        const secrets = secretsIn(authJson)
-        return {
-          completed: parsed.completed,
-          error: parsed.error
-            ? redact(parsed.error, secrets)
-            : parsed.completed
-              ? null
-              : redact(proc.stderr.slice(-2000), secrets) || null,
-          lastMessage: lastMessage?.trim() ? lastMessage : parsed.lastAgentMessage,
-          usage: parsed.usage,
-          turns: parsed.turns,
-          commandsAttempted: parsed.commandsAttempted,
-          fileChanges: parsed.fileChanges,
-          toolCalls: parsed.toolCalls,
-        }
-      } finally {
-        await home.cleanup()
-      }
-    })
+      },
+      { background: args.background, signal: args.ctx.signal },
+    )
   }
 
   private async captureRefreshedAuth(authFile: string, original: string): Promise<void> {

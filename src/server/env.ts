@@ -20,6 +20,7 @@ const schema = z
     SQUASH_DATA_DIR: z.string().min(1).default('./data'),
     SQUASH_SIGNUPS: z.enum(['invite', 'open']).default('invite'),
     SQUASH_WORKER: z.enum(['on', 'off']).default('on'),
+    /** Reviews running at once. Reviews in parts take at most all but one of them (jobs/worker.ts, long lane). */
     SQUASH_REVIEW_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(2),
     /**
      * Large pull requests (ones reviewed in more than one part): `request` (default) reviews them

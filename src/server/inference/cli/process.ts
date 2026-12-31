@@ -130,24 +130,74 @@ export function findExecutable(name: string, pathEnv = process.env.PATH ?? ''): 
   return null
 }
 
-/** Serialise async work per key (e.g. one Codex run per provider, so token refreshes never race). */
-export class KeyedLock {
-  private readonly tails = new Map<string, Promise<void>>()
+interface LockWaiter {
+  start: () => void
+}
 
-  async run<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const previous = this.tails.get(key) ?? Promise.resolve()
-    let release!: () => void
-    const current = new Promise<void>((r) => {
-      release = r
-    })
-    const tail = previous.then(() => current)
-    this.tails.set(key, tail)
-    await previous
+interface LockState {
+  busy: boolean
+  /** Waiting runs, oldest first: `[0]` everything else, `[1]` background runs. */
+  queues: [LockWaiter[], LockWaiter[]]
+}
+
+/**
+ * Serialise async work per key (e.g. one Codex run per provider, so token refreshes never race).
+ * Waiting runs go in order, except that `background` runs (the parts of a review in parts) let
+ * every other waiting run go first, so a call someone is waiting on waits at most for the run in
+ * progress. A run whose `signal` aborts while it waits leaves the queue and rejects with the
+ * signal's reason.
+ */
+export class KeyedLock {
+  private readonly keys = new Map<string, LockState>()
+
+  async run<T>(
+    key: string,
+    fn: () => Promise<T>,
+    options: { background?: boolean; signal?: AbortSignal } = {},
+  ): Promise<T> {
+    await this.acquire(key, options)
     try {
       return await fn()
     } finally {
-      release()
-      if (this.tails.get(key) === tail) this.tails.delete(key)
+      this.release(key)
     }
+  }
+
+  private acquire(key: string, { background, signal }: { background?: boolean; signal?: AbortSignal }): Promise<void> {
+    if (signal?.aborted) return Promise.reject(signal.reason)
+    let state = this.keys.get(key)
+    if (!state) {
+      state = { busy: false, queues: [[], []] }
+      this.keys.set(key, state)
+    }
+    if (!state.busy) {
+      state.busy = true
+      return Promise.resolve()
+    }
+    const queue = state.queues[background ? 1 : 0]
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const i = queue.indexOf(waiter)
+        if (i >= 0) queue.splice(i, 1)
+        reject(signal?.reason)
+      }
+      const waiter: LockWaiter = {
+        start: () => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve()
+        },
+      }
+      queue.push(waiter)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  private release(key: string): void {
+    const state = this.keys.get(key)
+    if (!state) return
+    const next = state.queues[0].shift() ?? state.queues[1].shift()
+    // The lock passes straight to the next run (still busy), or the key is forgotten.
+    if (next) next.start()
+    else this.keys.delete(key)
   }
 }

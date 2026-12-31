@@ -14,7 +14,7 @@ import {
 import { getEnv } from '../env'
 import type { RepoContext } from '../github/context'
 import { announceFixed, publishReview, threadIdsForComments, upsertSummaryComment } from '../github/publish'
-import { PermanentJobError, withRetryAfter } from '../jobs/types'
+import { type JobContext, PermanentJobError, withRetryAfter } from '../jobs/types'
 import { flatten, resolveSettings } from '../settings/resolve'
 import { checkCeiling } from './ceiling'
 import { deps } from './deps'
@@ -46,6 +46,7 @@ import {
   type ReviewEnding,
   renderCheckCompleted,
   renderCheckInProgress,
+  renderCheckWaitingForLargeReview,
   renderLargePrNotice,
   renderLargeReviewRunningCheck,
   renderLargeReviewRunningNotice,
@@ -96,6 +97,12 @@ export interface RunOptions {
   /** 1-based attempt number from the job queue. */
   attempt?: number
   maxAttempts?: number
+  /**
+   * The job queue's long lane (`JobContext.enterLongLane`): a review in parts enters it before its
+   * parts start, so it never takes the last review slot; it may wait there for an earlier large
+   * review. Absent (tests that call `runReview` directly), parts start at once.
+   */
+  enterLongLane?: JobContext['enterLongLane']
 }
 
 type Stage = 'inference' | 'git' | 'github' | 'other'
@@ -473,7 +480,7 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
         look = taken
         lookTakenNow = true
         console.log(
-          `[squash] review ${reviewId}: first look in ${secs(taken.durationMs)} on ${providerKind ?? '?'} ${model.model} (attempt ${taken.attempt}; ${taken.usage.inputTokens.toLocaleString('en-US')} in / ${taken.usage.outputTokens.toLocaleString('en-US')} out tokens), ${secs(since())} after the review started (check run ${secs(lap.check)}, checkout ${secs(lap.checkout - lap.check)}, diff ${secs(lap.diff - lap.checkout)})`,
+          `[squash] review ${reviewId}: first look in ${secs(taken.durationMs)} on ${providerKind ?? '?'} ${model.model} (attempt ${taken.attempt}; ${taken.usage.inputTokens.toLocaleString('en-US')} in / ${taken.usage.outputTokens.toLocaleString('en-US')} out tokens${taken.queuedMs >= 1000 ? `; ${secs(taken.queuedMs)} of it queued behind another run on this provider` : ''}), ${secs(since())} after the review started (check run ${secs(lap.check)}, checkout ${secs(lap.checkout - lap.check)}, diff ${secs(lap.diff - lap.checkout)})`,
         )
       } catch (error) {
         throwIfAborted()
@@ -712,6 +719,28 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
           .then(() => reviewGh.updateCheckRun(ref, runCheckRunId, { status: 'in_progress', output }))
           .catch(() => undefined)
       }
+      // A review in parts never takes the last review slot (the job queue's long lane): while
+      // earlier large reviews fill that share, it waits here, its slot handed back, before any part.
+      if (opts.enterLongLane) {
+        const waitingSince = Date.now()
+        let waited = false
+        await opts.enterLongLane({
+          signal,
+          onWait: () => {
+            waited = true
+            console.log(
+              `[squash] review ${reviewId}: waiting for an earlier large review to finish before its ${parts.length} parts start`,
+            )
+            if (!runCheckRunId) return
+            const output = renderCheckWaitingForLargeReview(parts.length, shownLook())
+            progress = progress
+              .then(() => reviewGh.updateCheckRun(ref, runCheckRunId, { status: 'in_progress', output }))
+              .catch(() => undefined)
+          },
+        })
+        throwIfAborted()
+        if (waited) console.log(`[squash] review ${reviewId}: its turn came after ${secs(Date.now() - waitingSince)}`)
+      }
       reportProgress(0, true)
       console.log(
         `[squash] review ${reviewId}: ${diff.stats.files} files, ${diff.stats.additions + diff.stats.deletions} changed lines → ${parts.length} parts, ${concurrency} at a time`,
@@ -758,6 +787,8 @@ export async function runReview(reviewId: string, opts: RunOptions = {}): Promis
             maxSteps: AGENT_LIMITS.maxSteps,
             timeoutMs: AGENT_LIMITS.timeoutMs,
             signal: partSignal,
+            // Calls someone is waiting on (first looks, single-pass reviews) go before parts.
+            background: true,
             mockOutput: () =>
               mockReviewOutput({
                 files: part.files,

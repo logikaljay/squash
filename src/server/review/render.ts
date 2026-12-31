@@ -573,6 +573,20 @@ export function withFirstLook(
   }
 }
 
+/**
+ * A review in parts waiting for its turn: large reviews never take the last review slot (the job
+ * queue's long lane), so with that share full this one waits for an earlier one to finish.
+ */
+export function renderCheckWaitingForLargeReview(parts: number, firstLook?: ShownFirstLook | null): CheckOutput {
+  return withFirstLook(
+    {
+      title: 'Waiting for another large review',
+      summary: `This PR is large, so squash will review it in ${parts} parts. It starts as soon as a large review ahead of it finishes, and will post one combined review. Smaller pull requests are still reviewed in the meantime.`,
+    },
+    firstLook,
+  )
+}
+
 export function renderCheckInProgress(
   attempt: number,
   maxAttempts: number,

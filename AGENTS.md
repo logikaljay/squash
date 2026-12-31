@@ -491,6 +491,13 @@ const save = useAction(updateSettings, { success: 'Settings saved' })
   Risk levels and their wording come from `src/lib/risk.ts` and `renderRisk`; don't format a risk elsewhere.
   In tests the harness keeps first-look calls apart: `h.firstLooks` / `h.firstLookRun`, so `h.requests` and
   `h.engineRun` stay the review's own.
+- A review in parts enters the job queue's long lane (`JobContext.enterLongLane`, passed in as
+  `RunOptions.enterLongLane`) before its first part: large reviews hold at most all but one `review.run` slot,
+  and one that finds that share full hands its slot back and waits its turn (check run "Waiting for another large
+  review"). Its part calls set `AgentRequest.background`: Codex runs one at a time per provider, and every other
+  call (first looks, single-pass reviews) goes before queued background runs. On Codex a call's timeout starts
+  when its turn comes, never while it queues. Tests that run a large review from inside another large review's
+  engine call deadlock on the lane: run the second beside it (see "a newer explicit request stops it").
 - A running review in parts is marked in-process (`markRunningReviewLarge`): a push never aborts, carries or
   supersedes it (`PendingReview.large`, `TriggerDecision.alongside`; the new review gets the `pr:<id>:alongside`
   dedupe key). At publish it is posted on its own commit with `ReviewContext.behind` (all wording in

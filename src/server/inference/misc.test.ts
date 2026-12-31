@@ -6,6 +6,7 @@ import { classifyHttpStatus, InferenceError, retryAfterFromHeaders } from './err
 import { engineFromCredentials } from './index'
 import { MockEngine, mockAllowed } from './mock'
 import { extractJson, outputSchema, strictJsonSchema, validateOutput } from './output'
+import { RunContext } from './run-context'
 import { assertSafeProviderUrl, classifyAddress, guardedFetch, parseProviderUrl } from './url-guard'
 
 describe('url guard', () => {
@@ -231,5 +232,38 @@ describe('mock engine', () => {
     resetEnv()
     expect(mockAllowed()).toBe(false)
     expect(() => new MockEngine()).toThrow(/development and tests/)
+  })
+})
+
+describe('RunContext', () => {
+  test('the timeout counts from start(): a run queued for longer than its timeout still gets all of it', async () => {
+    const ctx = new RunContext(undefined, 30, { start: false })
+    await Bun.sleep(60)
+    expect(ctx.signal.aborted).toBe(false)
+    expect(ctx.elapsedMs).toBe(0)
+    ctx.start()
+    ctx.start() // again: the clock does not restart
+    await Bun.sleep(10)
+    expect(ctx.signal.aborted).toBe(false)
+    await Bun.sleep(40)
+    expect(ctx.stopReason).toMatchObject({ kind: 'timeout' })
+    ctx.dispose()
+  })
+
+  test("the caller's signal stops it before the clock starts", () => {
+    const parent = new AbortController()
+    const ctx = new RunContext(parent.signal, 1000, { start: false })
+    parent.abort()
+    expect(ctx.stopReason).toMatchObject({ kind: 'aborted' })
+    ctx.start() // no timer for a stopped run
+    expect(ctx.stopReason).toMatchObject({ kind: 'aborted' })
+    ctx.dispose()
+  })
+
+  test('started at once by default', async () => {
+    const ctx = new RunContext(undefined, 20)
+    await Bun.sleep(40)
+    expect(ctx.stopReason).toMatchObject({ kind: 'timeout' })
+    ctx.dispose()
   })
 })

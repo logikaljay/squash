@@ -5,7 +5,15 @@ import { setupTestDb } from '../db/testing'
 import { resetEnv } from '../env'
 import { backoffMs, claimNext, enqueue, recoverStuckJobs, retryDelayMs } from './queue'
 import { PermanentJobError, RetryJobError, withRetryAfter } from './types'
-import { concurrencyFor, registerHandler, resetWorkerForTests, runDueJobs, startWorker, stopWorker } from './worker'
+import {
+  concurrencyFor,
+  longLimitFor,
+  registerHandler,
+  resetWorkerForTests,
+  runDueJobs,
+  startWorker,
+  stopWorker,
+} from './worker'
 
 const t = setupTestDb()
 
@@ -186,6 +194,97 @@ describe('worker', () => {
     expect(job(id)?.status).toBe('running')
     await stopWorker(20)
     expect(job(id)).toMatchObject({ status: 'queued', attempts: 0, lockedBy: null })
+  })
+})
+
+describe('the long lane', () => {
+  /**
+   * `review.run` jobs that each wait for `release[id]()`; a payload id starting with `long` enters
+   * the long lane first. Records the order things happen in.
+   */
+  function laneHandler() {
+    const log: string[] = []
+    const release = new Map<string, () => void>()
+    registerHandler('review.run', async ({ reviewId }, { enterLongLane, signal }) => {
+      log.push(`start ${reviewId}`)
+      if (reviewId.startsWith('long')) {
+        await enterLongLane({ onWait: () => log.push(`wait ${reviewId}`) })
+        log.push(`turn ${reviewId}`)
+      }
+      await new Promise<void>((resolve, reject) => {
+        release.set(reviewId, resolve)
+        signal.addEventListener('abort', () => reject(signal.reason))
+      })
+      log.push(`end ${reviewId}`)
+    })
+    const finish = async (id: string) => {
+      release.get(id)?.()
+      await Bun.sleep(1)
+    }
+    return { log, finish }
+  }
+
+  test('long jobs hold all but one slot; the next long job hands its slot back and waits its turn', async () => {
+    process.env.SQUASH_REVIEW_CONCURRENCY = '2'
+    resetEnv()
+    expect(longLimitFor('review.run')).toBe(1)
+    const { log, finish } = laneHandler()
+    for (const id of ['long_a', 'long_b', 'short_c', 'short_d', 'short_e'])
+      await enqueue('review.run', { reviewId: id })
+    // long_a has the long share; long_b hands its slot back to wait, so the same pass claims short_c
+    const all: Promise<void>[] = [...runDueJobs()]
+    expect(all).toHaveLength(3)
+    await Bun.sleep(1)
+    expect(log).toEqual(['start long_a', 'start long_b', 'wait long_b', 'start short_c', 'turn long_a'])
+    expect(runDueJobs()).toHaveLength(0) // long_a + short_c fill both slots
+
+    // a short job finishing frees a slot for a new job; long_b still waits for long_a
+    await finish('short_c')
+    all.push(...runDueJobs())
+    await Bun.sleep(1)
+    expect(log.slice(-2)).toEqual(['end short_c', 'start short_d'])
+
+    // long_a finishing gives long_b its turn before any new job is claimed
+    await finish('long_a')
+    expect(log.slice(-2)).toEqual(['end long_a', 'turn long_b'])
+    expect(runDueJobs()).toHaveLength(0) // long_b + short_d
+    await finish('short_d')
+    all.push(...runDueJobs())
+    await Bun.sleep(1)
+    expect(log.at(-1)).toBe('start short_e')
+    await finish('long_b')
+    await finish('short_e')
+    await Promise.all(all)
+    expect(t.db.select().from(jobs).where(eq(jobs.status, 'done')).all()).toHaveLength(5)
+  })
+
+  test('with one slot, a long job still runs', async () => {
+    process.env.SQUASH_REVIEW_CONCURRENCY = '1'
+    resetEnv()
+    expect(longLimitFor('review.run')).toBe(1)
+    const { log, finish } = laneHandler()
+    await enqueue('review.run', { reviewId: 'long_a' })
+    const started = runDueJobs()
+    await Bun.sleep(1)
+    expect(log).toEqual(['start long_a', 'turn long_a'])
+    await finish('long_a')
+    await Promise.all(started)
+  })
+
+  test('a long job waiting for its turn leaves the queue when stopped', async () => {
+    process.env.SQUASH_REVIEW_CONCURRENCY = '2'
+    resetEnv()
+    const { log, finish } = laneHandler()
+    await enqueue('review.run', { reviewId: 'long_a' })
+    await enqueue('review.run', { reviewId: 'long_b' })
+    startWorker({ pollIntervalMs: 10 })
+    await Bun.sleep(30)
+    expect(log).toEqual(['start long_a', 'start long_b', 'wait long_b', 'turn long_a'])
+    // shutdown: long_a outlives the grace period too; both go back to the queue
+    await stopWorker(20)
+    expect(t.db.select().from(jobs).where(eq(jobs.status, 'queued')).all()).toHaveLength(2)
+    await finish('long_a')
+    expect(log).not.toContain('turn long_b')
   })
 })
 

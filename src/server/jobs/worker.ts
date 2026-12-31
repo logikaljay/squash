@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { getEnv } from '../env'
 import { claimNext, markDone, markFailed, pruneFinishedJobs, releaseJob, setWakeHandler } from './queue'
-import { type JobHandler, type JobKind, PermanentJobError } from './types'
+import { type JobContext, type JobHandler, type JobKind, PermanentJobError } from './types'
 
 // In-process worker (architecture §7). One per process, started by boot().
 // State lives on globalThis so the Vite dev server re-evaluating this module doesn't start a second
@@ -19,6 +19,20 @@ interface Running {
   abort: AbortController
   /** Set by stopWorker when it gives up waiting and re-queues the job. */
   released: boolean
+  /**
+   * In its kind's long lane (`JobContext.enterLongLane`): `waiting` for a turn, holding no slot, or
+   * `running`, holding one of the long share.
+   */
+  long?: 'waiting' | 'running'
+  /** Resolves when it is `running` in the long lane. */
+  turn?: Promise<void>
+}
+
+/** A long job waiting for its turn (`JobContext.enterLongLane`). */
+interface LongWaiter {
+  jobId: string
+  kind: string
+  admit: () => void
 }
 
 interface WorkerState {
@@ -33,6 +47,8 @@ interface WorkerState {
   lastPruneAt: number
   /** The loop body of the newest copy of this module (see the note at the top). */
   tick: () => void
+  /** Long jobs waiting for their turn, oldest first. */
+  longQueue: LongWaiter[]
 }
 
 const KEY = Symbol.for('squash.jobs.worker')
@@ -52,8 +68,11 @@ function state(): WorkerState {
       ticking: false,
       lastPruneAt: 0,
       tick,
+      longQueue: [],
     }
   }
+  // A state left by an older copy of this module may predate a field.
+  g[KEY].longQueue ??= []
   return g[KEY]
 }
 
@@ -72,10 +91,87 @@ export function concurrencyFor(kind: string): number {
   return 4
 }
 
+/**
+ * How many of a kind's slots long jobs may hold at once (`JobContext.enterLongLane`): all but one,
+ * so a long review never leaves the short ones waiting. One when the kind has a single slot.
+ */
+export function longLimitFor(kind: string): number {
+  return Math.max(1, concurrencyFor(kind) - 1)
+}
+
+/** Slots of `kind` in use: every job in flight except long jobs waiting for their turn. */
 function inFlightOf(kind: string): number {
   let n = 0
-  for (const r of state().inFlight.values()) if (r.kind === kind) n++
+  for (const r of state().inFlight.values()) if (r.kind === kind && r.long !== 'waiting') n++
   return n
+}
+
+function longRunningOf(kind: string): number {
+  let n = 0
+  for (const r of state().inFlight.values()) if (r.kind === kind && r.long === 'running') n++
+  return n
+}
+
+/** Give waiting long jobs their turn, oldest first, while their kind has room. Before any claim. */
+function admitLongJobs(): void {
+  const s = state()
+  if (s.stopping) return
+  for (let i = 0; i < s.longQueue.length; ) {
+    const w = s.longQueue[i] as LongWaiter
+    if (longRunningOf(w.kind) < longLimitFor(w.kind) && inFlightOf(w.kind) < concurrencyFor(w.kind)) {
+      s.longQueue.splice(i, 1)
+      w.admit()
+    } else {
+      i++
+    }
+  }
+}
+
+function enterLongLane(
+  jobId: string,
+  entry: Running,
+  options: Parameters<JobContext['enterLongLane']>[0] = {},
+): Promise<void> {
+  const s = state()
+  if (entry.turn) return entry.turn
+  const { kind } = entry
+  const ahead = s.longQueue.some((w) => w.kind === kind)
+  if (!ahead && longRunningOf(kind) < longLimitFor(kind)) {
+    entry.long = 'running'
+    entry.turn = Promise.resolve()
+    return entry.turn
+  }
+  const signals = [entry.abort.signal, ...(options.signal ? [options.signal] : [])]
+  const aborted = signals.find((sig) => sig.aborted)
+  if (aborted) return Promise.reject(aborted.reason)
+  entry.long = 'waiting'
+  entry.turn = new Promise<void>((resolve, reject) => {
+    const onAbort = (event: Event) => {
+      for (const sig of signals) sig.removeEventListener('abort', onAbort)
+      const i = s.longQueue.indexOf(waiter)
+      if (i >= 0) s.longQueue.splice(i, 1)
+      reject((event.target as AbortSignal).reason)
+    }
+    const waiter: LongWaiter = {
+      jobId,
+      kind,
+      admit: () => {
+        for (const sig of signals) sig.removeEventListener('abort', onAbort)
+        entry.long = 'running'
+        resolve()
+      },
+    }
+    s.longQueue.push(waiter)
+    for (const sig of signals) sig.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    options.onWait?.()
+  } catch {
+    // reporting the wait must never break the job
+  }
+  // Its slot is free now: the next job may take it.
+  schedule(0)
+  return entry.turn
 }
 
 /**
@@ -86,6 +182,7 @@ export function runDueJobs(): Promise<void>[] {
   const s = state()
   const started: Promise<void>[] = []
   if (s.stopping) return started
+  admitLongJobs()
   for (const [kind, handler] of s.handlers) {
     while (inFlightOf(kind) < concurrencyFor(kind)) {
       const job = claimNext(kind, s.id)
@@ -96,7 +193,12 @@ export function runDueJobs(): Promise<void>[] {
       s.inFlight.set(job.id, entry)
       entry.promise = (async () => {
         try {
-          await handler(job.payload as never, { job, attempt: job.attempts, signal: abort.signal })
+          await handler(job.payload as never, {
+            job,
+            attempt: job.attempts,
+            signal: abort.signal,
+            enterLongLane: (options) => enterLongLane(job.id, entry, options),
+          })
           if (!entry.released) markDone(job.id)
         } catch (error) {
           // stopWorker() already put the job back in the queue
@@ -108,6 +210,9 @@ export function runDueJobs(): Promise<void>[] {
           )
         } finally {
           if (s.inFlight.get(job.id) === entry) s.inFlight.delete(job.id)
+          s.longQueue = s.longQueue.filter((w) => w.jobId !== job.id)
+          // A freed slot goes to a long job waiting for its turn before any new job.
+          admitLongJobs()
           if (s.started && !s.stopping) schedule(0)
         }
       })()
@@ -185,6 +290,7 @@ export async function stopWorker(graceMs = 25_000): Promise<void> {
     }
   }
   s.inFlight.clear()
+  s.longQueue = []
   s.stopping = false
 }
 

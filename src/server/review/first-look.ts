@@ -199,7 +199,10 @@ export function buildFirstLookPrompt(input: FirstLookInput): string {
 /** A first look as it was just taken: which attempt answered, and how long that attempt took. */
 export interface FirstLookRun extends FirstLook {
   attempt: number
+  /** The answering attempt, from the call to its answer (`queuedMs` included). */
   durationMs: number
+  /** Of that, the time it waited for another run on the provider (Codex runs one at a time). */
+  queuedMs: number
 }
 
 /**
@@ -232,7 +235,13 @@ export async function runFirstLook(
         signal: args.signal,
         mockOutput: () => mockFirstLook({ files: args.input.files }),
       })
-      return { ...firstLookSchema.parse(res.output), usage: res.usage, attempt, durationMs: Date.now() - started }
+      return {
+        ...firstLookSchema.parse(res.output),
+        usage: res.usage,
+        attempt,
+        durationMs: Date.now() - started,
+        queuedMs: res.queuedMs ?? 0,
+      }
     } catch (error) {
       const again = attempt < FIRST_LOOK_LIMITS.attempts && !args.signal.aborted && isInferenceError(error, 'timeout')
       if (!again) throw error

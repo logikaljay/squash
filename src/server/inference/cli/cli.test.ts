@@ -467,6 +467,37 @@ describe('process runner', () => {
     expect(order.indexOf('end a1')).toBeLessThan(order.indexOf('start a2'))
     expect(order.indexOf('start b1')).toBeLessThan(order.indexOf('end a1'))
   })
+  test('KeyedLock: background runs let every other waiting run go first; otherwise oldest first', async () => {
+    const lock = new KeyedLock()
+    const order: string[] = []
+    const job = (name: string, background?: boolean) =>
+      lock.run(
+        'k',
+        async () => {
+          order.push(name)
+          await Bun.sleep(5)
+        },
+        { background },
+      )
+    await Promise.all([job('running'), job('part 1', true), job('part 2', true), job('first look'), job('single pass')])
+    expect(order).toEqual(['running', 'first look', 'single pass', 'part 1', 'part 2'])
+  })
+  test('KeyedLock: a run whose signal aborts while it waits leaves the queue', async () => {
+    const lock = new KeyedLock()
+    const order: string[] = []
+    let release!: () => void
+    const held = lock.run('k', () => new Promise<void>((r) => (release = r)))
+    const stop = new AbortController()
+    const queued = lock.run('k', async () => order.push('queued'), { signal: stop.signal })
+    const next = lock.run('k', async () => order.push('next'))
+    stop.abort(new Error('gave up'))
+    expect(await queued.catch((e: Error) => e.message)).toBe('gave up')
+    release()
+    await Promise.all([held, next])
+    expect(order).toEqual(['next'])
+    // aborted before it even queued
+    expect(await lock.run('k', async () => 1, { signal: stop.signal }).catch((e: Error) => e.message)).toBe('gave up')
+  })
 })
 
 describe('ClaudeCodeEngine with a fake `claude`', () => {
@@ -723,6 +754,70 @@ describe('CodexEngine with a fake `codex`', () => {
     })
     await Promise.all([1, 2].map(() => engine.run({ model: 'm', system: 's', prompt: 'p', schema })))
     expect(maxActive).toBe(1)
+  })
+
+  test("a run's timeout counts from its turn, not while it queues behind another run", async () => {
+    const { file } = fakeCodex('codex-turn', {
+      events: codexSuccess(JSON.stringify(valid)),
+      lastMessage: JSON.stringify(valid),
+      sleep: 0.6,
+    })
+    const engine = new CodexEngine({
+      binary: file,
+      lockKey: 'prov_turn',
+      parentEnv: parentEnv(),
+      loadAuthJson: () => AUTH_V1,
+    })
+    const first = engine.run({ model: 'm', system: 's', prompt: 'p', schema })
+    // 0.6 s behind the first run, and a 3 s timeout of its own: it succeeds and says it queued
+    const second = await engine.run({ model: 'm', system: 's', prompt: 'p', schema, timeoutMs: 3000 })
+    expect(second.output).toEqual(valid)
+    expect(second.queuedMs).toBeGreaterThanOrEqual(400)
+    expect((await first).queuedMs).toBeLessThan(400)
+
+    // the caller's signal still takes a queued run out of the queue
+    const blocker = engine.run({ model: 'm', system: 's', prompt: 'p', schema })
+    const stop = new AbortController()
+    const queued = engine.run({ model: 'm', system: 's', prompt: 'p', schema, signal: stop.signal })
+    await Bun.sleep(50)
+    stop.abort()
+    const started = Date.now()
+    expect((await queued.catch((e) => e)).kind).toBe('aborted')
+    expect(Date.now() - started).toBeLessThan(300)
+    await blocker
+  })
+
+  test('background runs (parts of a review in parts) queue behind every other call', async () => {
+    const order = path.join(dir, 'codex-order')
+    writeFileSync(order, '')
+    writeFileSync(path.join(bin, 'codex-order.events'), codexSuccess(JSON.stringify(valid)))
+    const fake = script(
+      'codex-order',
+      [
+        // the prompt's last line names the call
+        `printf '%s\\n' "$(tail -n 1)" >> "${order}"`,
+        'sleep 0.2',
+        `cat "$(dirname "$0")/codex-order.events"`,
+      ].join('\n'),
+    )
+    const engine = new CodexEngine({
+      binary: fake,
+      lockKey: 'prov_order',
+      parentEnv: parentEnv(),
+      loadAuthJson: () => AUTH_V1,
+    })
+    const call = (name: string, background?: boolean) =>
+      engine.run({ model: 'm', system: 's', prompt: name, schema, background })
+    const running = call('part-1', true)
+    await Bun.sleep(50)
+    await Promise.all([running, call('part-2', true), call('first-look'), call('part-3', true), call('single-pass')])
+    expect(readFileSync(order, 'utf8').trim().split('\n')).toEqual([
+      'part-1',
+      'first-look',
+      'single-pass',
+      'part-2',
+      'part-3',
+    ])
   })
 
   test('a quick call sets low reasoning effort, and a timeout says how far the CLI had got', async () => {

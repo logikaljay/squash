@@ -24,8 +24,8 @@ export async function runPullRequestClosed(pullRequestId: string): Promise<void>
  * after each dev reload. Only registers; anything that must happen once per process goes in boot.
  */
 export function registerReviewJobs(): void {
-  registerHandler('review.run', ({ reviewId }, { signal, attempt, job }) =>
-    runReview(reviewId, { signal, attempt, maxAttempts: job.maxAttempts }),
+  registerHandler('review.run', ({ reviewId }, { signal, attempt, job, enterLongLane }) =>
+    runReview(reviewId, { signal, attempt, maxAttempts: job.maxAttempts, enterLongLane }),
   )
   registerHandler('review.pr_closed', ({ pullRequestId }) => runPullRequestClosed(pullRequestId))
 }
